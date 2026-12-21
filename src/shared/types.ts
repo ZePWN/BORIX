@@ -87,6 +87,15 @@ export interface UserPinRecord {
   createdAt: string;
 }
 
+export interface TrustedDeviceRecord {
+  id: string;
+  label: string;
+  platform: string;
+  authorizedAt: string;
+  lastSeenAt: string;
+  isCurrent?: boolean;
+}
+
 export interface AdminAuthStatus {
   needsSetup: boolean;
   envManaged: boolean;
@@ -95,6 +104,15 @@ export interface AdminAuthStatus {
   userLabel: string | null;
   requirePinForListeners: boolean;
   hasUserPins: boolean;
+  hasAdminAccount: boolean;
+  adminUsername: string | null;
+  totpEnabled: boolean;
+  requireDeviceAuth: boolean;
+  deviceTrusted: boolean;
+  deviceLabel: string | null;
+  deviceId: string | null;
+  trustedDeviceCount: number;
+  recoveryCodesRemaining: number;
 }
 
 export interface SpotifyPlaylistPreset {

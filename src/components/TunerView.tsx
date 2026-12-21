@@ -8,6 +8,7 @@ import {
   Search,
   SkipBack,
   SkipForward,
+  Smartphone,
   Square,
   Star,
 } from 'lucide-react';
@@ -30,6 +31,9 @@ interface TunerViewProps {
   onQualityChange: (quality: StreamQuality) => void;
   canAccessBackOffice: boolean;
   onOpenBackOffice: () => void;
+  lockScreenEnabled: boolean;
+  lockScreenSupported: boolean;
+  onToggleLockScreen: () => void;
 }
 
 export const TunerView: React.FC<TunerViewProps> = ({
@@ -45,6 +49,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
   onQualityChange,
   canAccessBackOffice,
   onOpenBackOffice,
+  lockScreenEnabled,
+  lockScreenSupported,
+  onToggleLockScreen,
 }) => {
   const [filterMode, setFilterMode] = useState<'all' | 'favorites'>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -257,43 +264,63 @@ export const TunerView: React.FC<TunerViewProps> = ({
             </button>
           </div>
 
-          {/* Stream Quality Segmented Switch */}
-          {supportsFlac ? (
-            <div
-              role="group"
-              aria-label="Stream audio quality"
-              className="flex items-center gap-1 p-1 rounded-lg bg-[#F1ECE2] dark:bg-[#141210] border border-[#E3DDD2] dark:border-[#2C2722]"
-            >
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Optional Lock Screen Remote Toggle (Media Session API + silent mobile audio bridge) */}
+            {lockScreenSupported && (
               <button
                 type="button"
-                onClick={() => onQualityChange('aac')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  state.quality === 'aac'
-                    ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
-                    : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+                onClick={onToggleLockScreen}
+                aria-pressed={lockScreenEnabled}
+                title="Keep Raspberry Pi Now Playing artwork and media controls active on your phone lock screen"
+                className={`h-9 px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  lockScreenEnabled
+                    ? 'border-amber-600/60 dark:border-amber-400/60 bg-amber-600/10 dark:bg-amber-400/15 text-amber-800 dark:text-amber-300'
+                    : 'border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#5E564C] dark:text-[#A99F91] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
                 }`}
               >
-                AAC 320k
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>{lockScreenEnabled ? 'Lock Screen Remote: On' : 'Lock Screen Remote'}</span>
               </button>
-              <button
-                type="button"
-                onClick={() => onQualityChange('flac')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  state.quality === 'flac'
-                    ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
-                    : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
-                }`}
+            )}
+
+            {/* Stream Quality Segmented Switch */}
+            {supportsFlac ? (
+              <div
+                role="group"
+                aria-label="Stream audio quality"
+                className="flex items-center gap-1 p-1 rounded-lg bg-[#F1ECE2] dark:bg-[#141210] border border-[#E3DDD2] dark:border-[#2C2722]"
               >
-                FLAC Lossless
-              </button>
-            </div>
-          ) : (
-            <div className="text-xs text-[#6B6257] dark:text-[#A1978A] font-mono tabular-nums">
-              {isSpotify
-                ? `Spotify Connect · ${settings.spotifyDeviceName}`
-                : 'Select a station to stream'}
-            </div>
-          )}
+                <button
+                  type="button"
+                  onClick={() => onQualityChange('aac')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    state.quality === 'aac'
+                      ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
+                      : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+                  }`}
+                >
+                  AAC 320k
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onQualityChange('flac')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    state.quality === 'flac'
+                      ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
+                      : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+                  }`}
+                >
+                  FLAC Lossless
+                </button>
+              </div>
+            ) : (
+              <div className="text-xs text-[#6B6257] dark:text-[#A1978A] font-mono tabular-nums">
+                {isSpotify
+                  ? `Spotify Connect · ${settings.spotifyDeviceName}`
+                  : 'Select a station to stream'}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 

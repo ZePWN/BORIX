@@ -15,6 +15,7 @@ services:
       PORT: ${PORT:-3000}
       BORIX_DATA_DIR: /app/data
       BORIX_ADMIN_PIN: ${BORIX_ADMIN_PIN:-}
+      BORIX_AUTH_ENCRYPTION_KEY: ${BORIX_AUTH_ENCRYPTION_KEY:-}
       BORIX_INTERNAL_TOKEN: ${BORIX_INTERNAL_TOKEN:-change-me-local-spotify-bridge-token}
       BORIX_DEVICE_NAME: ${BORIX_DEVICE_NAME:-BORIX}
       BORIX_AUDIO_DEVICE: ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
@@ -55,6 +56,28 @@ services:
       - ./soloist/soloist:/usr/local/bin/soloist:ro
       - ./data/soloist:/data
 
+  borix-caddy:
+    # Optional HTTPS reverse proxy with automatic Cloudflare DNS-01 TLS certificates
+    # Start with: docker compose --profile https up -d --build
+    profiles:
+      - https
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
+    container_name: borix-caddy
+    restart: unless-stopped
+    depends_on:
+      - borix
+    network_mode: host
+    environment:
+      BORIX_DOMAIN: ${BORIX_DOMAIN:-}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      PORT: ${PORT:-3000}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
   borix-spotify:
     # Optional open-source librespot fallback (start with: docker compose --profile librespot up -d)
     profiles:
@@ -91,3 +114,7 @@ services:
       - ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
       - --onevent
       - /usr/local/bin/spotify-event.sh
+
+volumes:
+  caddy_data:
+  caddy_config:

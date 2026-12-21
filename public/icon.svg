@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="108" fill="#141210" />
+  <rect x="34" y="34" width="444" height="444" rx="82" fill="#1C1916" stroke="#3A332B" stroke-width="6" />
+  <!-- Alpine VFD-inspired 7-band emblem -->
+  <g transform="translate(86, 132)">
+    <!-- Band 1 -->
+    <rect x="0" y="148" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="0" y="120" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="0" y="92" width="38" height="22" rx="4" fill="#EF4444" />
+    <!-- Band 2 -->
+    <rect x="50" y="148" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="50" y="120" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="50" y="92" width="38" height="22" rx="4" fill="#EF4444" />
+    <rect x="50" y="64" width="38" height="22" rx="4" fill="#38BDF8" />
+    <rect x="50" y="36" width="38" height="22" rx="4" fill="#38BDF8" />
+    <!-- Band 3 -->
+    <rect x="100" y="148" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="100" y="120" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="100" y="92" width="38" height="22" rx="4" fill="#EF4444" />
+    <rect x="100" y="64" width="38" height="22" rx="4" fill="#38BDF8" />
+    <!-- Band 4 -->
+    <rect x="150" y="148" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="150" y="120" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="150" y="92" width="38" height="22" rx="4" fill="#EF4444" />
+    <rect x="150" y="64" width="38" height="22" rx="4" fill="#38BDF8" />
+    <rect x="150" y="36" width="38" height="22" rx="4" fill="#38BDF8" />
+    <rect x="150" y="8" width="38" height="22" rx="4" fill="#7DD3FC" />
+    <!-- Band 5 -->
+    <rect x="200" y="148" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="200" y="120" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="200" y="92" width="38" height="22" rx="4" fill="#EF4444" />
+    <rect x="200" y="64" width="38" height="22" rx="4" fill="#38BDF8" />
+    <!-- Band 6 -->
+    <rect x="250" y="148" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="250" y="120" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="250" y="92" width="38" height="22" rx="4" fill="#EF4444" />
+    <rect x="250" y="64" width="38" height="22" rx="4" fill="#38BDF8" />
+    <rect x="250" y="36" width="38" height="22" rx="4" fill="#38BDF8" />
+    <!-- Band 7 -->
+    <rect x="300" y="148" width="38" height="22" rx="4" fill="#F59E0B" />
+    <rect x="300" y="120" width="38" height="22" rx="4" fill="#F59E0B" />
+  </g>
+  <!-- Bold BORIX wordmark -->
+  <text x="256" y="394" text-anchor="middle" fill="#F5F1EA" font-family="system-ui, -apple-system, sans-serif" font-weight="800" font-size="76" letter-spacing="14">BORIX</text>
+</svg>

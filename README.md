@@ -10,7 +10,9 @@
 - **Radio Paradise Included by Default**: Pre-configured with all four official [Radio Paradise](https://radioparadise.com/) mixes (**Main Mix**, **Mellow Mix**, **Rock Mix**, and **Global Mix**), supporting both **320 kbps AAC** and **FLAC Lossless** streams with live track metadata.
 - **Spotify Soloist & Playlist Playback**: Runs Spotify's headless **Spotify Soloist** engine over local WebSocket (`ws://127.0.0.1:8080`) so you can connect your Spotify account, browse your playlists, pin house playlists in **Back-Office**, and stream directly through the Raspberry Pi's **3.5mm aux jack** or **USB DAC**.
 - **Automatic Source Handover**: Starting a Spotify playlist or casting to **BORIX** automatically pauses any active internet radio stream so ALSA hands off the 3.5mm aux output cleanly without device busy errors.
-- **Admin PIN & User PIN Access Control**: Protect **Back-Office** with a hashed Admin PIN, and issue named **User PINs** that unlock playback while hiding **Back-Office** completely.
+- **Admin Account, Authenticator 2FA & Trusted Devices**: Create an Admin account with TOTP 2FA (Google Authenticator, 1Password, Authy, Bitwarden). Once enabled, unrecognized devices see a **Read-Only Now Playing** display until an Admin approves them with 2FA; approved devices stay trusted for PIN-only login until revoked in **Back-Office**.
+- **Installable PWA & Lock Screen Media Controls**: Add **BORIX** to your phone's home screen as a standalone Progressive Web App, and enable the optional **Lock Screen Remote** toggle in the Tuner to view track artwork and control playback from your lock screen while audio streams out the Raspberry Pi.
+- **Caddy + Cloudflare DNS-01 HTTPS**: Includes an optional multi-arch `borix-caddy` Docker profile compiled with `github.com/caddy-dns/cloudflare` for automatic Let's Encrypt HTTPS certificates — even for LAN-only domains behind NAT.
 - **Multi-Client Live Sync**: Playback state, active track, Soloist status, and volume changes synchronize across all connected browsers via Server-Sent Events (SSE).
 
 ---
@@ -77,7 +79,7 @@ BORIX_AUDIO_DEVICE=plughw:CARD=Headphones,DEV=0
    ```
    ```env
    PORT=3000
-   APP_URL=http://<your-raspberry-pi-ip>:3000
+   APP_URL=https://radio.example.com
    BORIX_DEVICE_NAME=BORIX
    BORIX_AUDIO_DEVICE=plughw:CARD=Headphones,DEV=0
    BORIX_INTERNAL_TOKEN=replace-with-a-random-local-secret
@@ -93,8 +95,9 @@ BORIX_AUDIO_DEVICE=plughw:CARD=Headphones,DEV=0
    ```
 3. In the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add your callback URL under **Redirect URIs**:
    ```text
-   http://<your-raspberry-pi-ip>:3000/auth/callback
+   https://radio.example.com/auth/callback
    ```
+   *(Or `http://<your-raspberry-pi-ip>:3000/auth/callback` if running HTTP-only on your LAN.)*
 
 ### 4. Build & Launch BORIX + Spotify Soloist
 
@@ -121,7 +124,44 @@ http://<your-raspberry-pi-ip>:3000
 
 ---
 
+## HTTPS with Caddy & Cloudflare DNS-01
+
+Running **BORIX** over HTTPS enables full PWA installation, secure device-trust cookies, and safe remote control. Because **Caddy** uses the **Cloudflare DNS-01** challenge, it obtains valid Let's Encrypt certificates **without needing port 80 open to the public internet** — ideal for both remote domains and private LAN DNS records.
+
+1. In Cloudflare (**My Profile → API Tokens → Create Token**), create a scoped token with:
+   - **Zone → Zone → Read**
+   - **Zone → DNS → Edit**
+   - **Zone Resources → Include → Specific Zone → `<your-domain>`**
+2. Set the HTTPS variables in `.env`:
+   ```env
+   APP_URL=https://radio.example.com
+   BORIX_DOMAIN=radio.example.com
+   CLOUDFLARE_API_TOKEN=your-scoped-cloudflare-api-token
+   ```
+3. Start **BORIX** with the `https` Docker Compose profile:
+   ```bash
+   docker compose --profile https up -d --build
+   ```
+
+> **Raspberry Pi 3B+ Build Tip**: Compiling Caddy with `xcaddy` on a 1 GB Pi 3B+ can take several minutes or run low on RAM. If needed, enable swap temporarily or cross-build the image on a desktop/laptop with `docker buildx build --platform linux/arm/v7 -f Dockerfile.caddy -t borix-caddy:latest .`.
+
+---
+
 ## Using BORIX
+
+### Admin Account, 2FA & Trusted Devices
+
+1. Open **Back-Office → Security & Devices** and create an **Admin Account** (username + password).
+2. Click **Set Up Authenticator 2FA**, scan the QR code with Google Authenticator, 1Password, Authy, or Bitwarden, and confirm the 6-digit code. Save your **8 single-use recovery codes** in a password manager.
+3. Enabling 2FA activates **Require 2FA device authorization** and automatically trusts your current Admin browser.
+4. Any new or unrecognized phone, tablet, or computer opening **BORIX** sees a **Read-Only Now Playing** view until an Admin clicks **Authorize This Device** and enters the Admin password + 6-digit 2FA code.
+5. Once authorized, that device can sign in using **PIN only** (Admin PIN or a named User PIN that hides **Back-Office**) and remains trusted until you click **Revoke** in **Back-Office → Security & Devices**.
+
+### Installing BORIX as a PWA & Lock Screen Remote
+
+- **Android / Desktop Chrome & Edge**: Tap **Install App** in the footer of **BORIX** (or use the browser's Install icon) to add **BORIX** to your home screen.
+- **iOS Safari**: Tap **Install App** in the footer for step-by-step instructions (**Share → Add to Home Screen**). Requires HTTPS (for example via the included Caddy + Cloudflare profile).
+- **Lock Screen Remote**: In the **Tuner** head unit transport bar, toggle **Lock Screen Remote** on. Because mobile browsers require an active audio session to display lock screen controls while audio actually plays out the Raspberry Pi, **BORIX** plays a lightweight silent audio loop on your phone so your lock screen displays live track title, artist, artwork, Play/Pause, and Next/Previous station controls.
 
 ### Playing Spotify Playlists via Spotify Soloist
 
@@ -130,19 +170,18 @@ http://<your-raspberry-pi-ip>:3000
 3. Tap **Play** on any playlist (or paste a Spotify playlist URL/URI into the quick launcher). **BORIX** automatically pauses any active internet radio stream to free the 3.5mm aux jack and sends the playlist straight to **Spotify Soloist**.
 4. You can also select **BORIX** from the Spotify app's **Devices** menu on any phone or laptop on the same LAN.
 
-### Back-Office Management & PIN Security
+### Back-Office Management
 
-1. Open **Back-Office** in the top navigation bar and create your **4–8 digit Admin PIN** on first run.
-2. **Radio Stations**: Add `http://` or `https://` MP3, AAC, or FLAC streams, reorder stations, favorite presets, or restore Radio Paradise defaults.
-3. **Spotify Playlists**: Pin shared house Spotify playlist URLs/URIs so anyone on the home network can play them in one tap from the **Spotify** tab.
-4. **Audio Hardware**: Scan Raspberry Pi ALSA cards, switch between the **3.5mm Headphone Jack** and **USB DAC**, and configure startup and max safety volume limits.
-5. **PIN Security**: Create named **User PINs** (e.g., *Family*, *Living Room*) that unlock the Tuner and Spotify tabs while keeping **Back-Office** completely hidden.
+1. **Radio Stations**: Add `http://` or `https://` MP3, AAC, or FLAC streams, reorder stations, favorite presets, or restore Radio Paradise defaults.
+2. **Spotify Playlists**: Pin shared house Spotify playlist URLs/URIs so anyone on the home network can play them in one tap from the **Spotify** tab.
+3. **Audio Hardware**: Scan Raspberry Pi ALSA cards, switch between the **3.5mm Headphone Jack** and **USB DAC**, and configure startup and max safety volume limits.
+4. **Security & Devices**: Manage the Admin Account, 2FA TOTP + recovery codes, authorized devices, Admin PIN, and named **User PINs** that hide **Back-Office**.
 
 ---
 
 ## Local Development (Without a Raspberry Pi)
 
-**BORIX** automatically detects whether Raspberry Pi ALSA hardware (`/dev/snd`, `mpv`, `aplay`) and a local **Spotify Soloist** daemon are available. When running on a laptop or in a browser preview environment, **BORIX** seamlessly falls back to browser radio playback and lets you connect your Spotify account, manage playlists, and simulate Soloist handover directly in the UI.
+**BORIX** automatically detects whether Raspberry Pi ALSA hardware (`/dev/snd`, `mpv`, `aplay`) and a local **Spotify Soloist** daemon are available. When running on a laptop or in a browser preview environment, **BORIX** seamlessly falls back to browser radio playback and lets you test Admin 2FA device enrollment, PWA installation, and Spotify playlist management directly in the UI.
 
 ```bash
 npm install
@@ -161,4 +200,5 @@ Visit `http://localhost:3000`.
   - Confirm `/dev/snd:/dev/snd` is mapped and no desktop PipeWire/PulseAudio process is exclusively holding the card. On Raspberry Pi OS Lite, ALSA has direct access by default.
   - Check `docker logs borix` and `docker logs borix-soloist` for exact ALSA device messages.
 - **Spotify does not see BORIX in Devices**: Ensure `network_mode: host` remains enabled in `docker-compose.yml` so mDNS broadcasts reach your local network.
-- **Resetting a forgotten Admin PIN**: Set `BORIX_ADMIN_PIN=1234` temporarily in `.env` and restart with `docker compose up -d`, or delete `adminPinHash` from `./data/borix-config.json`.
+- **Caddy fails to issue a certificate**: Check `docker logs borix-caddy`, confirm `CLOUDFLARE_API_TOKEN` has `Zone:Read` and `DNS:Edit` for your zone, and verify `BORIX_DOMAIN` matches a DNS record in Cloudflare.
+- **Locked out of Admin 2FA or Admin PIN**: Use one of your 8 single-use recovery codes to authorize a device, or if completely locked out, edit `./data/borix-config.json` on the Raspberry Pi (remove `adminPinHash` or set `requireDeviceAuth: false`) and restart with `docker compose restart borix`.

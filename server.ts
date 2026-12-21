@@ -1,25 +1,44 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import express, { type Request, type Response } from 'express';
+import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
-import type { AdminAuthStatus, AudioSettings, OutputMode, StreamQuality } from './src/shared/types.ts';
+import type {
+  AdminAuthStatus,
+  AudioSettings,
+  OutputMode,
+  PlaybackState,
+  Station,
+  StreamQuality,
+} from './src/shared/types.ts';
 import { audioController } from './server/audioController.ts';
 import {
+  DEVICE_TRUST_COOKIE_NAME,
+  checkAuthRateLimit,
+  clearAuthFailures,
   createListenerAuthMiddleware,
   createSession,
   extractBearerToken,
+  getClientRateKey,
   getEnvAdminPin,
   getValidSession,
   hashPin,
+  hashTokenSha256,
+  isTrustedRequestOrigin,
   isValidAlsaDevice,
+  isValidPassword,
   isValidPinFormat,
+  isValidUsername,
+  recordAuthFailure,
   requireAdminAuth,
-  revokeSessionsByRole,
-  revokeSessionsForUser,
   revokeSessionToken,
+  revokeSessionsByRole,
+  revokeSessionsForDevice,
+  revokeSessionsForUser,
   timingSafeEqualText,
   validateExternalHttpUrl,
   validateSpotifyBridgeRequest,
@@ -40,24 +59,50 @@ import {
   getRedirectUri,
   getSpotifyBasicAuthHeader,
   getSpotifyOAuthStatus,
-  isAllowedRequestOrigin,
   isSpotifyOAuthConfigured,
   normalizeSpotifyUri,
   playPlaylistViaSpotifyWebApi,
   renderOAuthCallbackHtml,
   saveSpotifySession,
 } from './server/spotifyOAuth.ts';
-import { store } from './server/store.ts';
+import { store, type StoredTrustedDevice } from './server/store.ts';
+import {
+  buildOtpAuthUri,
+  decryptSecret,
+  encryptSecret,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  normalizeRecoveryCode,
+  parseDevicePlatform,
+  verifyTotpCode,
+} from './server/totp.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-function getAuthStatus(req: Request): AdminAuthStatus {
+// Trusted devices stay trusted until explicitly revoked in Back-Office (10-year cookie)
+const DEVICE_TRUST_MAX_AGE_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
+function resolveTrustedDevice(req: Request): StoredTrustedDevice | null {
+  const rawToken = req.cookies?.[DEVICE_TRUST_COOKIE_NAME];
+  if (typeof rawToken !== 'string' || rawToken.length < 32) return null;
+  const found = store.findTrustedDeviceByTokenHash(hashTokenSha256(rawToken));
+  if (!found) return null;
+  store.touchTrustedDevice(found.id);
+  return found;
+}
+
+function getAuthStatus(req: Request, overrideSession?: { role: 'admin' | 'user'; userLabel: string } | null): AdminAuthStatus {
   const envPin = getEnvAdminPin();
   const storedHash = store.getAdminPinHash();
-  const session = getValidSession(extractBearerToken(req));
+  const session =
+    overrideSession !== undefined ? overrideSession : getValidSession(extractBearerToken(req));
   const needsSetup = !envPin && !storedHash;
   const userPins = store.getUserPins();
+  const adminAccount = store.getAdminAccount();
+  const trustedDevice = resolveTrustedDevice(req);
+  const requireDeviceAuth = Boolean(adminAccount?.totpEnabled && store.getRequireDeviceAuth());
+
   return {
     needsSetup,
     envManaged: Boolean(envPin),
@@ -66,14 +111,49 @@ function getAuthStatus(req: Request): AdminAuthStatus {
     userLabel: session ? session.userLabel : null,
     requirePinForListeners: !needsSetup && store.getRequirePinForListeners(),
     hasUserPins: userPins.length > 0,
+    hasAdminAccount: Boolean(adminAccount),
+    adminUsername: adminAccount ? adminAccount.username : null,
+    totpEnabled: Boolean(adminAccount?.totpEnabled),
+    requireDeviceAuth,
+    deviceTrusted: Boolean(trustedDevice),
+    deviceLabel: trustedDevice ? trustedDevice.label : null,
+    deviceId: trustedDevice ? trustedDevice.id : null,
+    trustedDeviceCount: store.getTrustedDeviceCount(),
+    recoveryCodesRemaining: adminAccount ? adminAccount.recoveryCodeHashes.length : 0,
   };
 }
 
-const requireListenerAuth = createListenerAuthMiddleware(() => {
-  const envPin = getEnvAdminPin();
-  const storedHash = store.getAdminPinHash();
-  if (!envPin && !storedHash) return false;
-  return store.getRequirePinForListeners();
+function isDeviceAuthActive(): boolean {
+  const adminAccount = store.getAdminAccount();
+  return Boolean(adminAccount?.totpEnabled && store.getRequireDeviceAuth());
+}
+
+function sanitizeReadOnlyState(state: PlaybackState): PlaybackState {
+  return {
+    ...state,
+    streamUrl: null,
+    activeAlsaDevice: 'protected',
+    lastError: null,
+  };
+}
+
+function sanitizeReadOnlyStations(stations: Station[]): Station[] {
+  return stations.map((s) => ({
+    ...s,
+    streamUrl: '',
+    flacStreamUrl: undefined,
+  }));
+}
+
+const requireListenerAuth = createListenerAuthMiddleware({
+  isDeviceAuthRequired: () => isDeviceAuthActive(),
+  isDeviceTrusted: (req) => Boolean(resolveTrustedDevice(req)),
+  isPinRequired: () => {
+    const envPin = getEnvAdminPin();
+    const storedHash = store.getAdminPinHash();
+    if (!envPin && !storedHash) return false;
+    return store.getRequirePinForListeners();
+  },
 });
 
 function sanitizeText(value: unknown, maxLen: number): string {
@@ -84,7 +164,7 @@ function sanitizeText(value: unknown, maxLen: number): string {
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
-  // CRITICAL: Trust upstream TLS proxy so Secure + SameSite=None cookies work inside iframe preview
+  // CRITICAL: Trust upstream TLS proxy (AI Studio preview / Caddy Cloudflare HTTPS)
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
   app.use(cookieParser());
@@ -102,6 +182,19 @@ async function startServer(): Promise<void> {
     sameSite: 'none' as const,
     path: '/auth/callback',
   };
+
+  function issueTrustedDeviceCookie(req: Request, res: Response, label: string) {
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashTokenSha256(rawToken);
+    const id = `dev-${crypto.randomBytes(6).toString('hex')}`;
+    const platform = parseDevicePlatform(req.headers['user-agent']);
+    const record = store.addTrustedDevice(id, label, platform, tokenHash);
+    res.cookie(DEVICE_TRUST_COOKIE_NAME, rawToken, {
+      ...BASE_COOKIE_OPTIONS,
+      maxAge: DEVICE_TRUST_MAX_AGE_MS,
+    });
+    return record;
+  }
 
   // ---------------------------------------------------------------------------
   // Health & Bootstrap
@@ -123,13 +216,23 @@ async function startServer(): Promise<void> {
     const spotifyOAuth = getSpotifyOAuthStatus(sid);
     const soloist = soloistClient.getStatus();
 
+    const isReadOnlyDevice = auth.requireDeviceAuth && !auth.deviceTrusted && auth.role !== 'admin';
+    if (isReadOnlyDevice) {
+      res.json({
+        state: sanitizeReadOnlyState(audioController.getState()),
+        stations: sanitizeReadOnlyStations(store.getStations()),
+        spotifyPlaylists: [],
+        settings: store.getSettings(),
+        auth,
+        soloist: { ...soloist, wsUrl: 'local' },
+        spotifyOAuth: { configured: spotifyOAuth.configured, connected: false },
+      });
+      return;
+    }
+
     if (auth.requirePinForListeners && !auth.authenticated) {
       res.json({
-        state: {
-          ...audioController.getState(),
-          streamUrl: null,
-          track: null,
-        },
+        state: sanitizeReadOnlyState(audioController.getState()),
         stations: [],
         spotifyPlaylists: [],
         settings: store.getSettings(),
@@ -139,6 +242,7 @@ async function startServer(): Promise<void> {
       });
       return;
     }
+
     res.json({
       state: audioController.getState(),
       stations: store.getStations(),
@@ -159,25 +263,52 @@ async function startServer(): Promise<void> {
   });
 
   // ---------------------------------------------------------------------------
-  // Real-time Server-Sent Events (SSE) for multi-client LAN sync
+  // Real-time Server-Sent Events (SSE) for multi-client sync
+  // Supports live read-only Now Playing for unrecognized devices
   // ---------------------------------------------------------------------------
-  app.get('/api/events', requireListenerAuth, (req: Request, res: Response) => {
+  app.get('/api/events', (req: Request, res: Response) => {
+    const auth = getAuthStatus(req);
+    const isReadOnlyDevice = auth.requireDeviceAuth && !auth.deviceTrusted && auth.role !== 'admin';
+
+    if (!isReadOnlyDevice && auth.requirePinForListeners && !auth.authenticated) {
+      res.status(401).json({ error: 'PIN authentication required to access BORIX.' });
+      return;
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const sendEvent = (eventName: string, data: unknown) => {
       res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    sendEvent('state', audioController.getState());
-    sendEvent('stations', store.getStations());
-    sendEvent('spotifyPlaylists', store.getSpotifyPlaylists());
-    sendEvent('settings', store.getSettings());
-    sendEvent('soloist', soloistClient.getStatus());
+    if (isReadOnlyDevice) {
+      sendEvent('state', sanitizeReadOnlyState(audioController.getState()));
+      sendEvent('stations', sanitizeReadOnlyStations(store.getStations()));
+    } else {
+      sendEvent('state', audioController.getState());
+      sendEvent('stations', store.getStations());
+      sendEvent('spotifyPlaylists', store.getSpotifyPlaylists());
+      sendEvent('settings', store.getSettings());
+      sendEvent('soloist', soloistClient.getStatus());
+    }
 
     const unsubscribe = audioController.subscribe((eventName, payload) => {
+      if (eventName === 'deviceRevoked') {
+        sendEvent('deviceRevoked', payload);
+        return;
+      }
+      if (isReadOnlyDevice) {
+        if (eventName === 'state') {
+          sendEvent('state', sanitizeReadOnlyState(payload as PlaybackState));
+        } else if (eventName === 'stations') {
+          sendEvent('stations', sanitizeReadOnlyStations(payload as Station[]));
+        }
+        return;
+      }
       sendEvent(eventName, payload);
     });
 
@@ -368,7 +499,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/oauth/logout', (req: Request, res: Response) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
+    if (!isTrustedRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin.' });
       return;
     }
@@ -399,7 +530,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/spotify/playlists/play', requireListenerAuth, async (req: Request, res: Response) => {
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    if (sid && !isAllowedRequestOrigin(req.headers.origin)) {
+    if (sid && !isTrustedRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin.' });
       return;
     }
@@ -590,7 +721,7 @@ async function startServer(): Promise<void> {
   });
 
   // ---------------------------------------------------------------------------
-  // Admin & User PIN Authentication
+  // Admin & User PIN Authentication + Admin Account 2FA + Trusted Devices
   // ---------------------------------------------------------------------------
   app.get('/api/auth/status', (req: Request, res: Response) => {
     res.json(getAuthStatus(req));
@@ -610,22 +741,33 @@ async function startServer(): Promise<void> {
     }
 
     store.setAdminPinHash(hashPin(pin));
-    const token = createSession('admin', 'Admin');
+    const currentDevice = resolveTrustedDevice(req);
+    const token = createSession('admin', 'Admin', undefined, currentDevice?.id ?? null);
     res.status(201).json({
       token,
-      auth: {
-        needsSetup: false,
-        envManaged: false,
-        authenticated: true,
-        role: 'admin',
-        userLabel: 'Admin',
-        requirePinForListeners: store.getRequirePinForListeners(),
-        hasUserPins: store.getUserPins().length > 0,
-      },
+      auth: getAuthStatus(req, { role: 'admin', userLabel: 'Admin' }),
     });
   });
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
+    const rateKey = getClientRateKey(req, 'pin_login');
+    const rateCheck = checkAuthRateLimit(rateKey, 15, 15 * 60 * 1000);
+    if (!rateCheck.allowed) {
+      res.status(429).json({
+        error: `Too many failed PIN attempts. Try again in ${rateCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const trustedDevice = resolveTrustedDevice(req);
+    if (isDeviceAuthActive() && !trustedDevice) {
+      res.status(403).json({
+        error:
+          'This device is not authorized for PIN-only login. Authorize it first using your Admin account and authenticator 2FA.',
+      });
+      return;
+    }
+
     const pin = sanitizeText(req.body?.pin, 32);
     const envPin = getEnvAdminPin();
     const storedHash = store.getAdminPinHash();
@@ -643,18 +785,11 @@ async function startServer(): Promise<void> {
     }
 
     if (isAdminMatch) {
-      const token = createSession('admin', 'Admin');
+      clearAuthFailures(rateKey);
+      const token = createSession('admin', 'Admin', undefined, trustedDevice?.id ?? null);
       res.json({
         token,
-        auth: {
-          needsSetup: false,
-          envManaged: Boolean(envPin),
-          authenticated: true,
-          role: 'admin',
-          userLabel: 'Admin',
-          requirePinForListeners: store.getRequirePinForListeners(),
-          hasUserPins: store.getUserPins().length > 0,
-        },
+        auth: getAuthStatus(req, { role: 'admin', userLabel: 'Admin' }),
       });
       return;
     }
@@ -663,28 +798,22 @@ async function startServer(): Promise<void> {
     const userPins = store.getUserPinsWithHashes();
     const matchedUser = userPins.find((u) => verifyPinHash(pin, u.pinHash));
     if (matchedUser) {
-      const token = createSession('user', matchedUser.label, matchedUser.id);
+      clearAuthFailures(rateKey);
+      const token = createSession('user', matchedUser.label, matchedUser.id, trustedDevice?.id ?? null);
       res.json({
         token,
-        auth: {
-          needsSetup: false,
-          envManaged: Boolean(envPin),
-          authenticated: true,
-          role: 'user',
-          userLabel: matchedUser.label,
-          requirePinForListeners: store.getRequirePinForListeners(),
-          hasUserPins: userPins.length > 0,
-        },
+        auth: getAuthStatus(req, { role: 'user', userLabel: matchedUser.label }),
       });
       return;
     }
 
+    recordAuthFailure(rateKey);
     res.status(401).json({ error: 'Incorrect PIN.' });
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
     revokeSessionToken(extractBearerToken(req));
-    res.json({ ok: true, auth: getAuthStatus(req) });
+    res.json({ ok: true, auth: getAuthStatus(req, null) });
   });
 
   app.post('/api/auth/change-pin', requireAdminAuth, (req: Request, res: Response) => {
@@ -721,8 +850,362 @@ async function startServer(): Promise<void> {
 
     store.setAdminPinHash(hashPin(newPin));
     revokeSessionsByRole('admin');
-    const freshToken = createSession('admin', 'Admin');
+    const trustedDevice = resolveTrustedDevice(req);
+    const freshToken = createSession('admin', 'Admin', undefined, trustedDevice?.id ?? null);
     res.json({ ok: true, token: freshToken });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Admin Account, Authenticator App TOTP 2FA & Trusted Device Enrollment
+  // ---------------------------------------------------------------------------
+  app.post('/api/auth/admin-account', requireAdminAuth, (req: Request, res: Response) => {
+    const username = sanitizeText(req.body?.username, 32);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+
+    if (!isValidUsername(username)) {
+      res.status(400).json({
+        error: 'Username must be 3 to 32 characters (letters, numbers, ., _, -).',
+      });
+      return;
+    }
+
+    if (!isValidPassword(password)) {
+      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      return;
+    }
+
+    const existing = store.getAdminAccount();
+    if (existing) {
+      if (!verifyPinHash(currentPassword, existing.passwordHash)) {
+        res.status(401).json({ error: 'Current Admin account password is incorrect.' });
+        return;
+      }
+    }
+
+    store.upsertAdminAccount(username, hashPin(password));
+    res.json({
+      ok: true,
+      auth: getAuthStatus(req),
+    });
+  });
+
+  app.post('/api/auth/2fa/enroll', requireAdminAuth, async (req: Request, res: Response) => {
+    const account = store.getAdminAccount();
+    if (!account) {
+      res.status(400).json({
+        error: 'Create your Admin account username and password first before enabling 2FA.',
+      });
+      return;
+    }
+
+    const secret = generateTotpSecret();
+    store.setPendingTotpSecret(encryptSecret(secret));
+    const otpauthUri = buildOtpAuthUri(account.username, secret, 'BORIX');
+    const qrDataUrl = await QRCode.toDataURL(otpauthUri, {
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 220,
+      color: {
+        dark: '#1C1917',
+        light: '#FFFFFF',
+      },
+    });
+
+    res.json({
+      qrDataUrl,
+      manualSecret: secret,
+      otpauthUri,
+    });
+  });
+
+  app.post('/api/auth/2fa/verify-setup', requireAdminAuth, (req: Request, res: Response) => {
+    if (!isTrustedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    const account = store.getAdminAccount();
+    if (!account || !account.pendingTotpSecretEnc) {
+      res.status(400).json({ error: 'No pending 2FA enrollment found. Start 2FA setup first.' });
+      return;
+    }
+
+    const secret = decryptSecret(account.pendingTotpSecretEnc);
+    if (!secret) {
+      res.status(500).json({ error: 'Could not read pending 2FA secret. Restart enrollment.' });
+      return;
+    }
+
+    const code = sanitizeText(req.body?.code, 16);
+    const deviceLabel = sanitizeText(req.body?.deviceLabel, 60) || 'Primary Admin Device';
+    const verified = verifyTotpCode(secret, code, account.lastUsedTotpStep);
+    if (!verified.valid || verified.step === undefined) {
+      res.status(401).json({
+        error: 'Invalid 6-digit authenticator code. Check your device clock and try again.',
+      });
+      return;
+    }
+
+    const recoveryCodes = generateRecoveryCodes(8);
+    const recoveryHashes = recoveryCodes.map((c) => hashPin(normalizeRecoveryCode(c)));
+    store.activateTotp(account.pendingTotpSecretEnc, recoveryHashes, verified.step);
+
+    // Automatically trust the current Admin browser so the owner is never locked out
+    let currentDevice = resolveTrustedDevice(req);
+    let issuedDevice: ReturnType<typeof issueTrustedDeviceCookie> | null = null;
+    if (!currentDevice) {
+      issuedDevice = issueTrustedDeviceCookie(req, res, deviceLabel);
+    }
+
+    const authStatus = getAuthStatus(req);
+    res.json({
+      ok: true,
+      recoveryCodes,
+      device: issuedDevice || currentDevice,
+      auth: {
+        ...authStatus,
+        deviceTrusted: true,
+        deviceId: issuedDevice?.id ?? currentDevice?.id ?? authStatus.deviceId,
+        deviceLabel: issuedDevice?.label ?? currentDevice?.label ?? authStatus.deviceLabel,
+        trustedDeviceCount: store.getTrustedDeviceCount(),
+      },
+      devices: store.getTrustedDevices(issuedDevice?.id ?? currentDevice?.id ?? null),
+    });
+  });
+
+  app.post('/api/auth/2fa/recovery-codes', requireAdminAuth, (req: Request, res: Response) => {
+    const account = store.getAdminAccount();
+    if (!account || !account.totpEnabled || !account.totpSecretEnc) {
+      res.status(400).json({ error: 'Authenticator 2FA is not enabled.' });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const totpCode = sanitizeText(req.body?.totpCode, 16);
+    if (!verifyPinHash(password, account.passwordHash)) {
+      res.status(401).json({ error: 'Admin password is incorrect.' });
+      return;
+    }
+
+    const secret = decryptSecret(account.totpSecretEnc);
+    if (!secret) {
+      res.status(500).json({ error: 'Stored 2FA secret is unreadable.' });
+      return;
+    }
+
+    const check = verifyTotpCode(secret, totpCode, account.lastUsedTotpStep);
+    if (!check.valid || check.step === undefined) {
+      res.status(401).json({ error: 'Invalid 6-digit authenticator code.' });
+      return;
+    }
+
+    store.setLastUsedTotpStep(check.step);
+    const recoveryCodes = generateRecoveryCodes(8);
+    store.setRecoveryCodeHashes(recoveryCodes.map((c) => hashPin(normalizeRecoveryCode(c))));
+    res.json({
+      ok: true,
+      recoveryCodes,
+      recoveryCodesRemaining: recoveryCodes.length,
+    });
+  });
+
+  app.post('/api/auth/2fa/disable', requireAdminAuth, (req: Request, res: Response) => {
+    const account = store.getAdminAccount();
+    if (!account || !account.totpEnabled || !account.totpSecretEnc) {
+      res.status(400).json({ error: 'Authenticator 2FA is already disabled.' });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const code = sanitizeText(req.body?.code, 32);
+
+    if (!verifyPinHash(password, account.passwordHash)) {
+      res.status(401).json({ error: 'Admin password is incorrect.' });
+      return;
+    }
+
+    const secret = decryptSecret(account.totpSecretEnc);
+    let secondFactorOk = false;
+    if (secret) {
+      const check = verifyTotpCode(secret, code, account.lastUsedTotpStep);
+      if (check.valid) secondFactorOk = true;
+    }
+    if (!secondFactorOk) {
+      const normalized = normalizeRecoveryCode(code);
+      secondFactorOk = account.recoveryCodeHashes.some((h) => verifyPinHash(normalized, h));
+    }
+
+    if (!secondFactorOk) {
+      res.status(401).json({ error: 'Invalid 2FA or recovery code.' });
+      return;
+    }
+
+    store.disableTotp();
+    res.json({ ok: true, auth: getAuthStatus(req) });
+  });
+
+  // Public (rate-limited) endpoint to authorize a new device via Admin Account + 2FA
+  app.post('/api/auth/device/authorize', (req: Request, res: Response) => {
+    if (!isTrustedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    const rateKey = getClientRateKey(req, 'device_auth');
+    const rateCheck = checkAuthRateLimit(rateKey, 10, 15 * 60 * 1000);
+    if (!rateCheck.allowed) {
+      res.status(429).json({
+        error: `Too many failed authorization attempts. Try again in ${rateCheck.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    const account = store.getAdminAccount();
+    if (!account || !account.totpEnabled || !account.totpSecretEnc) {
+      res.status(400).json({
+        error: 'Admin Account and Authenticator 2FA have not been configured yet.',
+      });
+      return;
+    }
+
+    const username = sanitizeText(req.body?.username, 32);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const code = sanitizeText(req.body?.code, 32);
+    const deviceLabel =
+      sanitizeText(req.body?.deviceLabel, 60) ||
+      parseDevicePlatform(req.headers['user-agent']);
+    const signInAsAdmin = Boolean(req.body?.signInAsAdmin);
+
+    const usernameMatches = timingSafeEqualText(
+      username.toLowerCase(),
+      account.username.toLowerCase()
+    );
+    const passwordMatches = verifyPinHash(password, account.passwordHash);
+    if (!usernameMatches || !passwordMatches) {
+      recordAuthFailure(rateKey);
+      res.status(401).json({ error: 'Invalid Admin username or password.' });
+      return;
+    }
+
+    const secret = decryptSecret(account.totpSecretEnc);
+    let secondFactorOk = false;
+    let usedRecoveryCode = false;
+
+    if (secret) {
+      const check = verifyTotpCode(secret, code, account.lastUsedTotpStep);
+      if (check.valid && check.step !== undefined) {
+        secondFactorOk = true;
+        store.setLastUsedTotpStep(check.step);
+      }
+    }
+
+    if (!secondFactorOk && code.length >= 6) {
+      const normalized = normalizeRecoveryCode(code);
+      const matchIdx = account.recoveryCodeHashes.findIndex((h) => verifyPinHash(normalized, h));
+      if (matchIdx !== -1) {
+        secondFactorOk = true;
+        usedRecoveryCode = true;
+        const remaining = account.recoveryCodeHashes.filter((_, idx) => idx !== matchIdx);
+        store.setRecoveryCodeHashes(remaining);
+      }
+    }
+
+    if (!secondFactorOk) {
+      recordAuthFailure(rateKey);
+      res.status(401).json({
+        error: 'Invalid 6-digit authenticator code or recovery code.',
+      });
+      return;
+    }
+
+    clearAuthFailures(rateKey);
+    const device = issueTrustedDeviceCookie(req, res, deviceLabel);
+
+    let token: string | null = null;
+    if (signInAsAdmin) {
+      token = createSession('admin', account.username, undefined, device.id);
+    }
+
+    const baseAuth = getAuthStatus(
+      req,
+      signInAsAdmin ? { role: 'admin', userLabel: account.username } : undefined
+    );
+
+    res.json({
+      ok: true,
+      device,
+      token,
+      usedRecoveryCode,
+      auth: {
+        ...baseAuth,
+        deviceTrusted: true,
+        deviceId: device.id,
+        deviceLabel: device.label,
+        trustedDeviceCount: store.getTrustedDeviceCount(),
+      },
+    });
+  });
+
+  app.get('/api/auth/devices', requireAdminAuth, (req: Request, res: Response) => {
+    const currentDevice = resolveTrustedDevice(req);
+    const account = store.getAdminAccount();
+    res.json({
+      devices: store.getTrustedDevices(currentDevice?.id ?? null),
+      requireDeviceAuth: isDeviceAuthActive(),
+      hasAdminAccount: Boolean(account),
+      adminUsername: account?.username ?? null,
+      totpEnabled: Boolean(account?.totpEnabled),
+      recoveryCodesRemaining: account ? account.recoveryCodeHashes.length : 0,
+    });
+  });
+
+  app.post('/api/auth/devices/trust-current', requireAdminAuth, (req: Request, res: Response) => {
+    if (!isTrustedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    const label =
+      sanitizeText(req.body?.label, 60) || parseDevicePlatform(req.headers['user-agent']);
+    const existing = resolveTrustedDevice(req);
+    if (existing) {
+      res.json({
+        ok: true,
+        device: existing,
+        devices: store.getTrustedDevices(existing.id),
+      });
+      return;
+    }
+
+    const device = issueTrustedDeviceCookie(req, res, label);
+    res.status(201).json({
+      ok: true,
+      device,
+      devices: store.getTrustedDevices(device.id),
+    });
+  });
+
+  app.delete('/api/auth/devices/:id', requireAdminAuth, (req: Request, res: Response) => {
+    const id = sanitizeText(req.params.id, 80);
+    const currentDevice = resolveTrustedDevice(req);
+    const revoked = store.revokeTrustedDevice(id);
+    if (!revoked) {
+      res.status(404).json({ error: 'Trusted device not found.' });
+      return;
+    }
+
+    revokeSessionsForDevice(id);
+    if (currentDevice?.id === id) {
+      res.clearCookie(DEVICE_TRUST_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+    }
+
+    audioController.broadcast('deviceRevoked', { deviceId: id });
+    res.json({
+      ok: true,
+      devices: store.getTrustedDevices(currentDevice?.id === id ? null : currentDevice?.id ?? null),
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -809,12 +1292,27 @@ async function startServer(): Promise<void> {
   });
 
   app.put('/api/auth/policy', requireAdminAuth, (req: Request, res: Response) => {
-    if (typeof req.body?.requirePinForListeners !== 'boolean') {
-      res.status(400).json({ error: 'requirePinForListeners boolean is required.' });
-      return;
+    const nextPin =
+      typeof req.body?.requirePinForListeners === 'boolean'
+        ? store.setRequirePinForListeners(req.body.requirePinForListeners)
+        : store.getRequirePinForListeners();
+
+    let nextDeviceAuth = isDeviceAuthActive();
+    if (typeof req.body?.requireDeviceAuth === 'boolean') {
+      const account = store.getAdminAccount();
+      if (req.body.requireDeviceAuth && (!account || !account.totpEnabled)) {
+        res.status(400).json({
+          error: 'Enable your Admin Account and Authenticator 2FA first before requiring device authorization.',
+        });
+        return;
+      }
+      nextDeviceAuth = store.setRequireDeviceAuth(req.body.requireDeviceAuth);
     }
-    const nextVal = store.setRequirePinForListeners(req.body.requirePinForListeners);
-    res.json({ requirePinForListeners: nextVal });
+
+    res.json({
+      requirePinForListeners: nextPin,
+      requireDeviceAuth: nextDeviceAuth,
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -1062,12 +1560,20 @@ async function startServer(): Promise<void> {
     res.json({ settings: updated, state: audioController.getState() });
   });
 
+  const httpServer = http.createServer(app);
+
   // ---------------------------------------------------------------------------
   // Frontend Mounting (Vite middleware in dev, static dist in production)
   // ---------------------------------------------------------------------------
   if (!IS_PROD) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: hmrDisabled ? false : true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1084,7 +1590,7 @@ async function startServer(): Promise<void> {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
       `[BORIX] Running on http://0.0.0.0:${PORT} (mode: ${IS_PROD ? 'production' : 'development'}, audio: ${audioController.getState().driverMode})`
     );
@@ -1093,7 +1599,7 @@ async function startServer(): Promise<void> {
   const gracefulExit = () => {
     soloistClient.shutdown();
     audioController.shutdown();
-    server.close(() => process.exit(0));
+    httpServer.close(() => process.exit(0));
   };
   process.on('SIGINT', gracefulExit);
   process.on('SIGTERM', gracefulExit);

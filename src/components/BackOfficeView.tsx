@@ -29,6 +29,7 @@ import type {
   UserPinRecord,
 } from '../shared/types';
 import { borixApi } from '../lib/api';
+import { SecurityDevicesPanel } from './SecurityDevicesPanel';
 
 interface BackOfficeViewProps {
   auth: AdminAuthStatus;
@@ -37,7 +38,7 @@ interface BackOfficeViewProps {
   spotifyPlaylists: SpotifyPlaylistPreset[];
   settings: AudioSettings;
   onAuthenticated: (token: string, nextAuth: AdminAuthStatus) => void;
-  onAuthPolicyChanged: (patch: { requirePinForListeners?: boolean; hasUserPins?: boolean }) => void;
+  onAuthPolicyChanged: (patch: Partial<AdminAuthStatus>) => void;
   onLoggedOut: (nextAuth: AdminAuthStatus) => void;
   onStationsUpdated: (stations: Station[]) => void;
   onSpotifyPlaylistsUpdated: (playlists: SpotifyPlaylistPreset[]) => void;
@@ -468,7 +469,10 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     if (!adminToken) return;
     setUserPinError(null);
     try {
-      const res = await borixApi.updateAccessPolicy(nextRequired, adminToken);
+      const res = await borixApi.updateAccessPolicy(
+        { requirePinForListeners: nextRequired },
+        adminToken
+      );
       setRequirePinForListeners(res.requirePinForListeners);
       onAuthPolicyChanged({ requirePinForListeners: res.requirePinForListeners });
       onNotify(
@@ -668,7 +672,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                   : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
               }`}
             >
-              PIN Security
+              Security &amp; Devices
             </button>
           </div>
 
@@ -1339,9 +1343,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         </form>
       )}
 
-      {/* TAB 3: Admin PIN & Listener User PINs */}
-      {activeTab === 'security' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* TAB 3: Admin Account 2FA, Trusted Devices, Listener User PINs & Admin PIN */}
+      {activeTab === 'security' && adminToken && (
+        <div className="space-y-6">
+          <SecurityDevicesPanel
+            auth={auth}
+            adminToken={adminToken}
+            onAuthUpdated={onAuthPolicyChanged}
+            onNotify={onNotify}
+          />
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left 7 Columns: Listener User PINs (Hide Back-Office) */}
           <section className="lg:col-span-7 rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-5">
             <div className="flex items-start justify-between gap-3 pb-4 border-b border-[#EAE4D8] dark:border-[#2A2520]">
@@ -1543,6 +1555,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               </form>
             )}
           </section>
+          </div>
         </div>
       )}
     </div>

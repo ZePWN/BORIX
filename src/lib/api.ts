@@ -11,6 +11,7 @@ import type {
   SpotifyWebPlaylist,
   Station,
   StreamQuality,
+  TrustedDeviceRecord,
   UserPinRecord,
 } from '../shared/types';
 
@@ -21,6 +22,7 @@ async function requestJson<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'BORIX',
     ...(options.body ? { 'Content-Type': 'application/json' } : {}),
   };
 
@@ -50,6 +52,7 @@ export interface BorixEventHandlers {
   onSpotifyPlaylists: (playlists: SpotifyPlaylistPreset[]) => void;
   onSettings: (settings: AudioSettings) => void;
   onSoloist: (soloist: SoloistStatus) => void;
+  onDeviceRevoked?: (payload: { deviceId: string }) => void;
 }
 
 /**
@@ -125,6 +128,8 @@ export function subscribeBorixEvents(
               handlers.onSettings(JSON.parse(rawData) as AudioSettings);
             } else if (eventName === 'soloist') {
               handlers.onSoloist(JSON.parse(rawData) as SoloistStatus);
+            } else if (eventName === 'deviceRevoked') {
+              handlers.onDeviceRevoked?.(JSON.parse(rawData) as { deviceId: string });
             }
           } catch {
             // Ignore malformed SSE payload
@@ -359,15 +364,139 @@ export const borixApi = {
   },
 
   updateAccessPolicy(
-    requirePinForListeners: boolean,
+    patch: { requirePinForListeners?: boolean; requireDeviceAuth?: boolean },
     adminToken: string
-  ): Promise<{ requirePinForListeners: boolean }> {
+  ): Promise<{ requirePinForListeners: boolean; requireDeviceAuth: boolean }> {
     return requestJson(
       '/api/auth/policy',
       {
         method: 'PUT',
-        body: JSON.stringify({ requirePinForListeners }),
+        body: JSON.stringify(patch),
       },
+      adminToken
+    );
+  },
+
+  // Admin Account, Authenticator 2FA & Trusted Devices
+  saveAdminAccount(
+    payload: { username: string; password: string; currentPassword?: string },
+    adminToken: string
+  ): Promise<{ ok: boolean; auth: AdminAuthStatus }> {
+    return requestJson(
+      '/api/auth/admin-account',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  startTotpEnrollment(
+    adminToken: string
+  ): Promise<{ qrDataUrl: string; manualSecret: string; otpauthUri: string }> {
+    return requestJson('/api/auth/2fa/enroll', { method: 'POST' }, adminToken);
+  },
+
+  verifyTotpSetup(
+    payload: { code: string; deviceLabel: string },
+    adminToken: string
+  ): Promise<{
+    ok: boolean;
+    recoveryCodes: string[];
+    device: TrustedDeviceRecord;
+    auth: AdminAuthStatus;
+    devices: TrustedDeviceRecord[];
+  }> {
+    return requestJson(
+      '/api/auth/2fa/verify-setup',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  regenerateRecoveryCodes(
+    payload: { password: string; totpCode: string },
+    adminToken: string
+  ): Promise<{ ok: boolean; recoveryCodes: string[]; recoveryCodesRemaining: number }> {
+    return requestJson(
+      '/api/auth/2fa/recovery-codes',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  disableTotp(
+    payload: { password: string; code: string },
+    adminToken: string
+  ): Promise<{ ok: boolean; auth: AdminAuthStatus }> {
+    return requestJson(
+      '/api/auth/2fa/disable',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  authorizeDevice(payload: {
+    username: string;
+    password: string;
+    code: string;
+    deviceLabel: string;
+    signInAsAdmin?: boolean;
+  }): Promise<{
+    ok: boolean;
+    device: TrustedDeviceRecord;
+    token: string | null;
+    usedRecoveryCode: boolean;
+    auth: AdminAuthStatus;
+  }> {
+    return requestJson('/api/auth/device/authorize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listTrustedDevices(adminToken: string): Promise<{
+    devices: TrustedDeviceRecord[];
+    requireDeviceAuth: boolean;
+    hasAdminAccount: boolean;
+    adminUsername: string | null;
+    totpEnabled: boolean;
+    recoveryCodesRemaining: number;
+  }> {
+    return requestJson('/api/auth/devices', {}, adminToken);
+  },
+
+  trustCurrentDevice(
+    label: string,
+    adminToken: string
+  ): Promise<{ ok: boolean; device: TrustedDeviceRecord; devices: TrustedDeviceRecord[] }> {
+    return requestJson(
+      '/api/auth/devices/trust-current',
+      {
+        method: 'POST',
+        body: JSON.stringify({ label }),
+      },
+      adminToken
+    );
+  },
+
+  revokeTrustedDevice(
+    id: string,
+    adminToken: string
+  ): Promise<{ ok: boolean; devices: TrustedDeviceRecord[] }> {
+    return requestJson(
+      `/api/auth/devices/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
       adminToken
     );
   },

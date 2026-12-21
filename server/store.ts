@@ -4,6 +4,7 @@ import type {
   AudioSettings,
   SpotifyPlaylistPreset,
   Station,
+  TrustedDeviceRecord,
   UserPinRecord,
 } from '../src/shared/types.ts';
 
@@ -11,11 +12,30 @@ export interface StoredUserPin extends UserPinRecord {
   pinHash: string;
 }
 
+export interface StoredAdminAccount {
+  username: string;
+  passwordHash: string;
+  totpSecretEnc: string | null;
+  pendingTotpSecretEnc: string | null;
+  totpEnabled: boolean;
+  lastUsedTotpStep: number | null;
+  recoveryCodeHashes: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredTrustedDevice extends Omit<TrustedDeviceRecord, 'isCurrent'> {
+  tokenHash: string;
+}
+
 interface PersistedConfig {
   version: number;
   adminPinHash: string | null;
+  adminAccount: StoredAdminAccount | null;
   requirePinForListeners: boolean;
+  requireDeviceAuth: boolean;
   userPins: StoredUserPin[];
+  trustedDevices: StoredTrustedDevice[];
   spotifyPlaylists: SpotifyPlaylistPreset[];
   settings: AudioSettings;
   stations: Station[];
@@ -126,6 +146,7 @@ export function createDefaultSettings(): AudioSettings {
 
 class BorixStore {
   private config: PersistedConfig;
+  private lastTouchDiskWrite = new Map<string, number>();
 
   constructor() {
     this.config = this.loadOrInitialize();
@@ -144,10 +165,48 @@ class BorixStore {
         const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
         const parsed = JSON.parse(raw) as Partial<PersistedConfig>;
         const defaults = createDefaultSettings();
+        const adminAccount =
+          parsed.adminAccount &&
+          typeof parsed.adminAccount.username === 'string' &&
+          typeof parsed.adminAccount.passwordHash === 'string'
+            ? {
+                username: parsed.adminAccount.username,
+                passwordHash: parsed.adminAccount.passwordHash,
+                totpSecretEnc:
+                  typeof parsed.adminAccount.totpSecretEnc === 'string'
+                    ? parsed.adminAccount.totpSecretEnc
+                    : null,
+                pendingTotpSecretEnc:
+                  typeof parsed.adminAccount.pendingTotpSecretEnc === 'string'
+                    ? parsed.adminAccount.pendingTotpSecretEnc
+                    : null,
+                totpEnabled: Boolean(parsed.adminAccount.totpEnabled),
+                lastUsedTotpStep:
+                  typeof parsed.adminAccount.lastUsedTotpStep === 'number'
+                    ? parsed.adminAccount.lastUsedTotpStep
+                    : null,
+                recoveryCodeHashes: Array.isArray(parsed.adminAccount.recoveryCodeHashes)
+                  ? parsed.adminAccount.recoveryCodeHashes.filter(
+                      (x): x is string => typeof x === 'string'
+                    )
+                  : [],
+                createdAt:
+                  typeof parsed.adminAccount.createdAt === 'string'
+                    ? parsed.adminAccount.createdAt
+                    : new Date().toISOString(),
+                updatedAt:
+                  typeof parsed.adminAccount.updatedAt === 'string'
+                    ? parsed.adminAccount.updatedAt
+                    : new Date().toISOString(),
+              }
+            : null;
+
         return {
-          version: 1,
+          version: 2,
           adminPinHash: typeof parsed.adminPinHash === 'string' ? parsed.adminPinHash : null,
+          adminAccount,
           requirePinForListeners: Boolean(parsed.requirePinForListeners),
+          requireDeviceAuth: Boolean(parsed.requireDeviceAuth),
           userPins: Array.isArray(parsed.userPins)
             ? parsed.userPins.filter(
                 (u): u is StoredUserPin =>
@@ -155,6 +214,15 @@ class BorixStore {
                   typeof u.id === 'string' &&
                   typeof u.label === 'string' &&
                   typeof u.pinHash === 'string'
+              )
+            : [],
+          trustedDevices: Array.isArray(parsed.trustedDevices)
+            ? parsed.trustedDevices.filter(
+                (d): d is StoredTrustedDevice =>
+                  Boolean(d) &&
+                  typeof d.id === 'string' &&
+                  typeof d.label === 'string' &&
+                  typeof d.tokenHash === 'string'
               )
             : [],
           spotifyPlaylists: Array.isArray(parsed.spotifyPlaylists)
@@ -183,10 +251,13 @@ class BorixStore {
     }
 
     const initial: PersistedConfig = {
-      version: 1,
+      version: 2,
       adminPinHash: null,
+      adminAccount: null,
       requirePinForListeners: false,
+      requireDeviceAuth: false,
       userPins: [],
+      trustedDevices: [],
       spotifyPlaylists: [],
       settings: createDefaultSettings(),
       stations: createDefaultStations(),
@@ -201,10 +272,11 @@ class BorixStore {
     if (!tmpFile.startsWith(DATA_DIR + path.sep)) {
       throw new Error('Temporary config path escaped data directory.');
     }
-    fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf8');
+    fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpFile, CONFIG_FILE);
   }
 
+  // Admin PIN
   public getAdminPinHash(): string | null {
     return this.config.adminPinHash;
   }
@@ -214,6 +286,116 @@ class BorixStore {
     this.saveConfig(this.config);
   }
 
+  // Admin Account & TOTP 2FA
+  public getAdminAccount(): StoredAdminAccount | null {
+    return this.config.adminAccount ? { ...this.config.adminAccount } : null;
+  }
+
+  public upsertAdminAccount(username: string, passwordHash: string): StoredAdminAccount {
+    const now = new Date().toISOString();
+    const existing = this.config.adminAccount;
+    const nextAccount: StoredAdminAccount = existing
+      ? {
+          ...existing,
+          username,
+          passwordHash,
+          updatedAt: now,
+        }
+      : {
+          username,
+          passwordHash,
+          totpSecretEnc: null,
+          pendingTotpSecretEnc: null,
+          totpEnabled: false,
+          lastUsedTotpStep: null,
+          recoveryCodeHashes: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+    this.config = { ...this.config, adminAccount: nextAccount };
+    this.saveConfig(this.config);
+    return { ...nextAccount };
+  }
+
+  public setPendingTotpSecret(secretEnc: string): void {
+    if (!this.config.adminAccount) return;
+    this.config = {
+      ...this.config,
+      adminAccount: {
+        ...this.config.adminAccount,
+        pendingTotpSecretEnc: secretEnc,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    this.saveConfig(this.config);
+  }
+
+  public activateTotp(
+    secretEnc: string,
+    recoveryCodeHashes: string[],
+    lastUsedStep: number
+  ): void {
+    if (!this.config.adminAccount) return;
+    this.config = {
+      ...this.config,
+      requireDeviceAuth: true,
+      adminAccount: {
+        ...this.config.adminAccount,
+        totpSecretEnc: secretEnc,
+        pendingTotpSecretEnc: null,
+        totpEnabled: true,
+        lastUsedTotpStep: lastUsedStep,
+        recoveryCodeHashes,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    this.saveConfig(this.config);
+  }
+
+  public disableTotp(): void {
+    if (!this.config.adminAccount) return;
+    this.config = {
+      ...this.config,
+      requireDeviceAuth: false,
+      adminAccount: {
+        ...this.config.adminAccount,
+        totpSecretEnc: null,
+        pendingTotpSecretEnc: null,
+        totpEnabled: false,
+        lastUsedTotpStep: null,
+        recoveryCodeHashes: [],
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    this.saveConfig(this.config);
+  }
+
+  public setLastUsedTotpStep(step: number): void {
+    if (!this.config.adminAccount) return;
+    this.config = {
+      ...this.config,
+      adminAccount: {
+        ...this.config.adminAccount,
+        lastUsedTotpStep: step,
+      },
+    };
+    this.saveConfig(this.config);
+  }
+
+  public setRecoveryCodeHashes(hashes: string[]): void {
+    if (!this.config.adminAccount) return;
+    this.config = {
+      ...this.config,
+      adminAccount: {
+        ...this.config.adminAccount,
+        recoveryCodeHashes: hashes,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    this.saveConfig(this.config);
+  }
+
+  // Access Policies
   public getRequirePinForListeners(): boolean {
     return this.config.requirePinForListeners;
   }
@@ -224,6 +406,93 @@ class BorixStore {
     return this.config.requirePinForListeners;
   }
 
+  public getRequireDeviceAuth(): boolean {
+    return this.config.requireDeviceAuth;
+  }
+
+  public setRequireDeviceAuth(required: boolean): boolean {
+    this.config = { ...this.config, requireDeviceAuth: required };
+    this.saveConfig(this.config);
+    return this.config.requireDeviceAuth;
+  }
+
+  // Trusted Devices (Stay trusted until explicitly revoked in Back-Office)
+  public getTrustedDevices(currentDeviceId?: string | null): TrustedDeviceRecord[] {
+    return this.config.trustedDevices.map(({ id, label, platform, authorizedAt, lastSeenAt }) => ({
+      id,
+      label,
+      platform,
+      authorizedAt,
+      lastSeenAt,
+      isCurrent: Boolean(currentDeviceId && id === currentDeviceId),
+    }));
+  }
+
+  public getTrustedDeviceCount(): number {
+    return this.config.trustedDevices.length;
+  }
+
+  public findTrustedDeviceByTokenHash(tokenHash: string): StoredTrustedDevice | null {
+    const found = this.config.trustedDevices.find((d) => d.tokenHash === tokenHash);
+    return found ? { ...found } : null;
+  }
+
+  public addTrustedDevice(
+    id: string,
+    label: string,
+    platform: string,
+    tokenHash: string
+  ): TrustedDeviceRecord {
+    const now = new Date().toISOString();
+    const record: StoredTrustedDevice = {
+      id,
+      label,
+      platform,
+      tokenHash,
+      authorizedAt: now,
+      lastSeenAt: now,
+    };
+    this.config = {
+      ...this.config,
+      trustedDevices: [record, ...this.config.trustedDevices],
+    };
+    this.saveConfig(this.config);
+    return {
+      id: record.id,
+      label: record.label,
+      platform: record.platform,
+      authorizedAt: record.authorizedAt,
+      lastSeenAt: record.lastSeenAt,
+      isCurrent: true,
+    };
+  }
+
+  public touchTrustedDevice(id: string): void {
+    const nowMs = Date.now();
+    const lastWrite = this.lastTouchDiskWrite.get(id) ?? 0;
+    // Throttle SD-card disk writes to at most once every 5 minutes per device
+    if (nowMs - lastWrite < 5 * 60 * 1000) return;
+
+    const idx = this.config.trustedDevices.findIndex((d) => d.id === id);
+    if (idx === -1) return;
+
+    const next = this.config.trustedDevices.slice();
+    next[idx] = { ...next[idx], lastSeenAt: new Date(nowMs).toISOString() };
+    this.config = { ...this.config, trustedDevices: next };
+    this.lastTouchDiskWrite.set(id, nowMs);
+    this.saveConfig(this.config);
+  }
+
+  public revokeTrustedDevice(id: string): boolean {
+    const remaining = this.config.trustedDevices.filter((d) => d.id !== id);
+    if (remaining.length === this.config.trustedDevices.length) return false;
+    this.config = { ...this.config, trustedDevices: remaining };
+    this.lastTouchDiskWrite.delete(id);
+    this.saveConfig(this.config);
+    return true;
+  }
+
+  // Listener User PINs
   public getUserPins(): UserPinRecord[] {
     return this.config.userPins.map(({ id, label, createdAt }) => ({
       id,
@@ -262,6 +531,7 @@ class BorixStore {
     return true;
   }
 
+  // Spotify Playlist Presets
   public getSpotifyPlaylists(): SpotifyPlaylistPreset[] {
     return this.config.spotifyPlaylists.map((p) => ({ ...p }));
   }
@@ -292,6 +562,7 @@ class BorixStore {
     return true;
   }
 
+  // Audio Settings
   public getSettings(): AudioSettings {
     return { ...this.config.settings };
   }
@@ -306,6 +577,7 @@ class BorixStore {
     return { ...merged };
   }
 
+  // Radio Stations
   public getStations(): Station[] {
     return this.config.stations
       .slice()

@@ -1,0 +1,43 @@
+# BORIX Reverse Proxy (Caddy + Cloudflare DNS-01 TLS)
+# Set BORIX_DOMAIN and CLOUDFLARE_API_TOKEN in your .env file before running:
+#   docker compose --profile https up -d --build
+
+{
+	# Optional: uncomment to receive ACME certificate expiry notices
+	# email you@example.com
+}
+
+{$BORIX_DOMAIN} {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		# Bypass local router/Pi-hole split-DNS caches during ACME TXT propagation checks
+		resolvers 1.1.1.1 1.0.0.1
+	}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Stream live Server-Sent Events without buffering
+	handle /api/events* {
+		reverse_proxy 127.0.0.1:{$PORT:3000} {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	# Proxy web UI, PWA assets, REST API, and Spotify Soloist OAuth callback
+	handle {
+		reverse_proxy 127.0.0.1:{$PORT:3000} {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+}

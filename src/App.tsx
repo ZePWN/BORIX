@@ -14,6 +14,9 @@ import { borixApi, subscribeBorixEvents } from './lib/api';
 import { TunerView } from './components/TunerView';
 import { SpotifyView } from './components/SpotifyView';
 import { BackOfficeView } from './components/BackOfficeView';
+import { ReadOnlyNowPlaying } from './components/ReadOnlyNowPlaying';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { useMediaSessionRemote } from './hooks/useMediaSessionRemote';
 
 type ActiveTab = 'tuner' | 'spotify' | 'backoffice';
 
@@ -55,6 +58,15 @@ const INITIAL_AUTH: AdminAuthStatus = {
   userLabel: null,
   requirePinForListeners: false,
   hasUserPins: false,
+  hasAdminAccount: false,
+  adminUsername: null,
+  totpEnabled: false,
+  requireDeviceAuth: false,
+  deviceTrusted: false,
+  deviceLabel: null,
+  deviceId: null,
+  trustedDeviceCount: 0,
+  recoveryCodesRemaining: 0,
 };
 
 export default function App() {
@@ -108,15 +120,27 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setToast(null), 3200);
   }, []);
 
+  // Bump counter to re-bootstrap after device authorization or revocation
+  const [bootstrapRev, setBootstrapRev] = useState(0);
+
+  // Determine whether this browser is an unrecognized device restricted to Read-Only Now Playing
+  const isReadOnlyDevice =
+    !loading && auth.requireDeviceAuth && !auth.deviceTrusted && auth.role !== 'admin';
+
   // Determine whether Back-Office is visible in navigation & shortcuts:
   // Hidden for any User PIN session, and hidden for unauthenticated visitors once User PINs exist.
   const canAccessBackOffice =
-    auth.role === 'admin' ||
-    auth.needsSetup ||
-    (!auth.hasUserPins && !auth.requirePinForListeners && auth.role !== 'user');
+    !isReadOnlyDevice &&
+    (auth.role === 'admin' ||
+      auth.needsSetup ||
+      (!auth.hasUserPins && !auth.requirePinForListeners && auth.role !== 'user'));
 
   const isLockedBehindPinGate =
-    !loading && auth.requirePinForListeners && !auth.authenticated && !auth.needsSetup;
+    !loading &&
+    !isReadOnlyDevice &&
+    auth.requirePinForListeners &&
+    !auth.authenticated &&
+    !auth.needsSetup;
 
   // Ensure activeTab automatically returns to Tuner whenever Back-Office is hidden
   useEffect(() => {
@@ -125,13 +149,17 @@ export default function App() {
     }
   }, [canAccessBackOffice, activeTab]);
 
-  // Sync Tailwind v4 `.dark` class on <html>
+  // Sync Tailwind v4 `.dark` class on <html> and dynamic PWA theme-color meta tag
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'dark' ? '#141210' : '#F6F4EF');
     }
     try {
       window.localStorage.setItem('borix_theme', theme);
@@ -140,7 +168,7 @@ export default function App() {
     }
   }, [theme]);
 
-  // Bootstrap + header-authenticated SSE subscription (re-runs when sessionToken changes)
+  // Bootstrap + header-authenticated SSE subscription (re-runs when sessionToken or bootstrapRev changes)
   useEffect(() => {
     let mounted = true;
     let unsubscribeEvents: (() => void) | null = null;
@@ -157,7 +185,11 @@ export default function App() {
         if (data.soloist) setSoloist(data.soloist);
         if (data.spotifyOAuth) setSpotifyOAuth(data.spotifyOAuth);
 
-        const canSubscribe = !data.auth.requirePinForListeners || data.auth.authenticated;
+        const isDeviceReadOnly =
+          data.auth.requireDeviceAuth && !data.auth.deviceTrusted && data.auth.role !== 'admin';
+        const canSubscribe =
+          isDeviceReadOnly || !data.auth.requirePinForListeners || data.auth.authenticated;
+
         if (canSubscribe) {
           unsubscribeEvents = subscribeBorixEvents(sessionToken, {
             onState: (nextState) => {
@@ -175,6 +207,14 @@ export default function App() {
             onSoloist: (nextSoloist) => {
               if (mounted) setSoloist(nextSoloist);
             },
+            onDeviceRevoked: (payload) => {
+              if (!mounted) return;
+              if (data.auth.deviceId && payload.deviceId === data.auth.deviceId) {
+                setSessionToken(null);
+                setBootstrapRev((n) => n + 1);
+                notify('This device authorization was revoked in Back-Office.');
+              }
+            },
           });
         }
       })
@@ -189,7 +229,7 @@ export default function App() {
       mounted = false;
       unsubscribeEvents?.();
     };
-  }, [sessionToken]);
+  }, [sessionToken, bootstrapRev, notify]);
 
   // Browser HTML5 audio fallback (only active when driverMode === 'browser', i.e., non-Pi preview)
   useEffect(() => {
@@ -201,7 +241,7 @@ export default function App() {
       : Math.max(0, Math.min(1, playbackState.volume / 100));
     audioEl.volume = effectiveVolume;
 
-    if (playbackState.driverMode !== 'browser' || isLockedBehindPinGate) {
+    if (playbackState.driverMode !== 'browser' || isLockedBehindPinGate || isReadOnlyDevice) {
       if (!audioEl.paused) {
         audioEl.pause();
         audioEl.removeAttribute('src');
@@ -239,6 +279,7 @@ export default function App() {
     }
   }, [
     isLockedBehindPinGate,
+    isReadOnlyDevice,
     playbackState.driverMode,
     playbackState.source,
     playbackState.status,
@@ -378,6 +419,25 @@ export default function App() {
     }
   };
 
+  // Media Session API + Optional Lock Screen Remote silent bridge
+  const { lockScreenEnabled, lockScreenSupported, toggleLockScreenRemote } = useMediaSessionRemote({
+    state: playbackState,
+    stations,
+    settings,
+    canControl: !isReadOnlyDevice && !isLockedBehindPinGate,
+    onControl: (action) => void handleControl(action),
+    onSelectStation: (stationId) => void handleSelectStation(stationId),
+  });
+
+  const handleToggleLockScreen = async () => {
+    const active = await toggleLockScreenRemote();
+    notify(
+      active
+        ? 'Lock Screen Remote enabled — BORIX controls will appear on your lock screen.'
+        : 'Lock Screen Remote turned off.'
+    );
+  };
+
   const navItems = canAccessBackOffice
     ? ([
         { id: 'tuner' as ActiveTab, label: 'Tuner' },
@@ -388,6 +448,81 @@ export default function App() {
         { id: 'tuner' as ActiveTab, label: 'Tuner' },
         { id: 'spotify' as ActiveTab, label: 'Spotify Connect' },
       ] as const);
+
+  // Read-Only Now Playing mode for unrecognized devices when 2FA device auth is enforced
+  if (isReadOnlyDevice) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#F6F4EF] text-[#1C1917] dark:bg-[#141210] dark:text-[#F5F1EA] transition-colors duration-200">
+        <audio ref={audioRef} preload="none" className="hidden" />
+
+        <header className="sticky top-0 z-30 border-b border-[#E3DDD2] dark:border-[#2A2520] bg-[#F6F4EF]/95 dark:bg-[#141210]/95 backdrop-blur-sm">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+            <span className="font-display text-xl sm:text-2xl font-extrabold tracking-[0.16em] uppercase text-[#1C1917] dark:text-[#F5F1EA] whitespace-nowrap shrink-0">
+              BORIX
+            </span>
+            <div aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {theme === 'dark' ? (
+                <>
+                  <Sun className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">Light Mode</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-3.5 h-3.5 text-amber-700" />
+                  <span className="hidden sm:inline">Dark Mode</span>
+                </>
+              )}
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+          <ReadOnlyNowPlaying
+            state={playbackState}
+            stations={stations}
+            settings={settings}
+            onDeviceAuthorized={({ auth: nextAuth, token, label }) => {
+              if (token) setSessionToken(token);
+              setAuth(nextAuth);
+              setBootstrapRev((n) => n + 1);
+              notify(`Authorized "${label}" for PIN login.`);
+            }}
+          />
+        </main>
+
+        <footer className="border-t border-[#E3DDD2] dark:border-[#24201C] py-5 mt-8">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between gap-3 text-xs text-[#6B6257] dark:text-[#8E8477]">
+            <div className="flex items-center gap-2">
+              <span className="font-display font-extrabold tracking-[0.14em] uppercase text-[#1C1917] dark:text-[#F5F1EA]">
+                BORIX
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>Read-Only Now Playing</span>
+            </div>
+            <PWAInstallButton />
+          </div>
+        </footer>
+
+        <OfflineIndicator />
+
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-5 right-5 z-40 max-w-sm rounded-lg border border-[#D4CBB9] dark:border-[#3A332B] bg-white dark:bg-[#231F1B] px-4 py-3 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] shadow-lg"
+          >
+            {toast}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   // Full-screen PIN Lock Gate when Require PIN is enabled & visitor is unauthenticated
   if (isLockedBehindPinGate) {
@@ -570,6 +705,9 @@ export default function App() {
                 onQualityChange={handleQualityChange}
                 canAccessBackOffice={canAccessBackOffice}
                 onOpenBackOffice={() => setActiveTab('backoffice')}
+                lockScreenEnabled={lockScreenEnabled}
+                lockScreenSupported={lockScreenSupported}
+                onToggleLockScreen={() => void handleToggleLockScreen()}
               />
             )}
 
@@ -633,7 +771,16 @@ export default function App() {
             <span>Raspberry Pi Network Radio &amp; Spotify Connect Receiver</span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <PWAInstallButton />
+            {auth.deviceTrusted && auth.deviceLabel && (
+              <>
+                <span className="text-[#5E564C] dark:text-[#A99F91]">
+                  Trusted: {auth.deviceLabel}
+                </span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
             {auth.authenticated ? (
               <>
                 <span>Signed in as {auth.userLabel || (auth.role === 'admin' ? 'Admin' : 'Listener')}</span>
@@ -677,6 +824,8 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      <OfflineIndicator />
 
       {/* Switch PIN Modal (used to change between User PINs and Admin PIN cleanly) */}
       {showPinModal && (
