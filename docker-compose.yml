@@ -1,0 +1,93 @@
+services:
+  borix:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: borix
+    restart: unless-stopped
+    network_mode: host
+    devices:
+      - /dev/snd:/dev/snd
+    group_add:
+      - audio
+    environment:
+      NODE_ENV: production
+      PORT: ${PORT:-3000}
+      BORIX_DATA_DIR: /app/data
+      BORIX_ADMIN_PIN: ${BORIX_ADMIN_PIN:-}
+      BORIX_INTERNAL_TOKEN: ${BORIX_INTERNAL_TOKEN:-change-me-local-spotify-bridge-token}
+      BORIX_DEVICE_NAME: ${BORIX_DEVICE_NAME:-BORIX}
+      BORIX_AUDIO_DEVICE: ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
+      SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
+      SOLOIST_WS_URL: ${SOLOIST_WS_URL:-ws://127.0.0.1:8080}
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  borix-soloist:
+    # Spotify Soloist headless receiver & playlist playback engine for Raspberry Pi (ARMv7 / ARM64)
+    # Place your official Spotify Soloist binary at ./soloist/soloist before starting.
+    build:
+      context: .
+      dockerfile: Dockerfile.soloist
+    container_name: borix-soloist
+    restart: unless-stopped
+    depends_on:
+      - borix
+    # Host networking is required for Spotify Connect LAN discovery and loopback WS bridge (127.0.0.1:8080)
+    network_mode: host
+    devices:
+      - /dev/snd:/dev/snd
+    group_add:
+      - audio
+    environment:
+      BORIX_DEVICE_NAME: ${BORIX_DEVICE_NAME:-BORIX}
+      BORIX_AUDIO_DEVICE: ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
+      SPOTIFY_SOLOIST_API_KEY: ${SPOTIFY_SOLOIST_API_KEY:-}
+      SOLOIST_WS_BIND: 127.0.0.1:8080
+    volumes:
+      - ./soloist/soloist:/usr/local/bin/soloist:ro
+      - ./data/soloist:/data
+
+  borix-spotify:
+    # Optional open-source librespot fallback (start with: docker compose --profile librespot up -d)
+    profiles:
+      - librespot
+    image: flori4n/librespot:latest
+    container_name: borix-spotify
+    restart: unless-stopped
+    depends_on:
+      - borix
+    network_mode: host
+    devices:
+      - /dev/snd:/dev/snd
+    group_add:
+      - audio
+    environment:
+      BORIX_PORT: ${PORT:-3000}
+      BORIX_INTERNAL_TOKEN: ${BORIX_INTERNAL_TOKEN:-change-me-local-spotify-bridge-token}
+    volumes:
+      - ./scripts/spotify-event.sh:/usr/local/bin/spotify-event.sh:ro
+    command:
+      - librespot
+      - --name
+      - ${BORIX_DEVICE_NAME:-BORIX}
+      - --device-type
+      - speaker
+      - --bitrate
+      - "320"
+      - --enable-volume-normalisation
+      - --initial-volume
+      - "65"
+      - --backend
+      - alsa
+      - --device
+      - ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
+      - --onevent
+      - /usr/local/bin/spotify-event.sh

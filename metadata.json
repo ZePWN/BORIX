@@ -1,0 +1,6 @@
+{
+  "name": "BORIX",
+  "description": "Warm analog internet radio streamer and Spotify Connect receiver for Raspberry Pi in Docker.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

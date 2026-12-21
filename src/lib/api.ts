@@ -1,0 +1,451 @@
+import type {
+  AdminAuthStatus,
+  AlsaDevice,
+  AudioDriverMode,
+  AudioSettings,
+  BorixBootstrapPayload,
+  PlaybackState,
+  SoloistStatus,
+  SpotifyOAuthStatus,
+  SpotifyPlaylistPreset,
+  SpotifyWebPlaylist,
+  Station,
+  StreamQuality,
+  UserPinRecord,
+} from '../shared/types';
+
+async function requestJson<T>(
+  url: string,
+  options: RequestInit = {},
+  token?: string | null
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+  };
+
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await fetch(url, {
+    credentials: 'include',
+    ...options,
+    headers: {
+      ...headers,
+      ...(options.headers as Record<string, string> | undefined),
+    },
+  });
+
+  const data = (await response.json().catch(() => ({}))) as { error?: string } & T;
+  if (!response.ok) {
+    throw new Error(data.error || `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+export interface BorixEventHandlers {
+  onState: (state: PlaybackState) => void;
+  onStations: (stations: Station[]) => void;
+  onSpotifyPlaylists: (playlists: SpotifyPlaylistPreset[]) => void;
+  onSettings: (settings: AudioSettings) => void;
+  onSoloist: (soloist: SoloistStatus) => void;
+}
+
+/**
+ * Streams Server-Sent Events using fetch() so Authorization: Bearer tokens
+ * stay strictly in HTTP headers (never in URL query strings or localStorage).
+ */
+export function subscribeBorixEvents(
+  token: string | null,
+  handlers: BorixEventHandlers
+): () => void {
+  let disposed = false;
+  let controller: AbortController | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = async () => {
+    if (disposed) return;
+    controller = new AbortController();
+
+    try {
+      const headers: Record<string, string> = { Accept: 'text/event-stream' };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      const res = await fetch('/api/events', {
+        credentials: 'include',
+        headers,
+        signal: controller.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        if (res.status === 401 || res.status === 403) {
+          return;
+        }
+        throw new Error(`SSE status ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!disposed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf('\n\n');
+
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+
+          if (dataLines.length === 0) continue;
+          const rawData = dataLines.join('\n');
+          try {
+            if (eventName === 'state') {
+              handlers.onState(JSON.parse(rawData) as PlaybackState);
+            } else if (eventName === 'stations') {
+              handlers.onStations(JSON.parse(rawData) as Station[]);
+            } else if (eventName === 'spotifyPlaylists') {
+              handlers.onSpotifyPlaylists(JSON.parse(rawData) as SpotifyPlaylistPreset[]);
+            } else if (eventName === 'settings') {
+              handlers.onSettings(JSON.parse(rawData) as AudioSettings);
+            } else if (eventName === 'soloist') {
+              handlers.onSoloist(JSON.parse(rawData) as SoloistStatus);
+            }
+          } catch {
+            // Ignore malformed SSE payload
+          }
+        }
+      }
+    } catch {
+      // Transient drop or abort; reconnect if not disposed
+    }
+
+    if (!disposed) {
+      reconnectTimer = setTimeout(() => {
+        void connect();
+      }, 3000);
+    }
+  };
+
+  void connect();
+
+  return () => {
+    disposed = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    controller?.abort();
+  };
+}
+
+export const borixApi = {
+  bootstrap(token?: string | null): Promise<BorixBootstrapPayload> {
+    return requestJson<BorixBootstrapPayload>('/api/bootstrap', {}, token);
+  },
+
+  playStation(
+    stationId: string,
+    quality?: StreamQuality,
+    token?: string | null
+  ): Promise<{ state: PlaybackState }> {
+    return requestJson(
+      '/api/playback/play',
+      {
+        method: 'POST',
+        body: JSON.stringify({ stationId, quality }),
+      },
+      token
+    );
+  },
+
+  controlPlayback(
+    action: 'pause' | 'resume' | 'stop' | 'next' | 'prev',
+    token?: string | null
+  ): Promise<{ state: PlaybackState }> {
+    return requestJson(
+      '/api/playback/control',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      },
+      token
+    );
+  },
+
+  setVolume(
+    payload: { volume?: number; muted?: boolean },
+    token?: string | null
+  ): Promise<{ state: PlaybackState }> {
+    return requestJson(
+      '/api/playback/volume',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token
+    );
+  },
+
+  setQuality(
+    quality: StreamQuality,
+    token?: string | null
+  ): Promise<{ state: PlaybackState }> {
+    return requestJson(
+      '/api/playback/quality',
+      {
+        method: 'POST',
+        body: JSON.stringify({ quality }),
+      },
+      token
+    );
+  },
+
+  triggerSpotifyPreview(
+    action: 'connect' | 'pause' | 'disconnect',
+    token?: string | null
+  ): Promise<{ state: PlaybackState }> {
+    return requestJson(
+      '/api/spotify/preview-event',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      },
+      token
+    );
+  },
+
+  // Spotify OAuth & Soloist Playlist Playback
+  getSpotifyOAuthUrl(): Promise<{ url: string }> {
+    return requestJson('/api/spotify/oauth/url');
+  },
+
+  getSpotifyOAuthStatus(): Promise<SpotifyOAuthStatus> {
+    return requestJson('/api/spotify/oauth/status');
+  },
+
+  logoutSpotifyOAuth(): Promise<{ ok: boolean; spotifyOAuth: SpotifyOAuthStatus }> {
+    return requestJson('/api/spotify/oauth/logout', { method: 'POST' });
+  },
+
+  getUserSpotifyPlaylists(token?: string | null): Promise<{ playlists: SpotifyWebPlaylist[] }> {
+    return requestJson('/api/spotify/oauth/playlists', {}, token);
+  },
+
+  playSpotifyPlaylist(
+    payload: { uri: string; name?: string; coverUrl?: string },
+    token?: string | null
+  ): Promise<{ ok: boolean; via: 'soloist' | 'web_api'; state: PlaybackState }> {
+    return requestJson(
+      '/api/spotify/playlists/play',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token
+    );
+  },
+
+  addSpotifyPreset(
+    payload: { name: string; uri: string; description: string; coverUrl?: string },
+    adminToken: string
+  ): Promise<{ preset: SpotifyPlaylistPreset; spotifyPlaylists: SpotifyPlaylistPreset[] }> {
+    return requestJson(
+      '/api/spotify/presets',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  deleteSpotifyPreset(
+    id: string,
+    adminToken: string
+  ): Promise<{ ok: boolean; spotifyPlaylists: SpotifyPlaylistPreset[] }> {
+    return requestJson(
+      `/api/spotify/presets/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      adminToken
+    );
+  },
+
+  // PIN Auth & RBAC
+  setupPin(pin: string): Promise<{ token: string; auth: AdminAuthStatus }> {
+    return requestJson('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+  },
+
+  loginPin(pin: string): Promise<{ token: string; auth: AdminAuthStatus }> {
+    return requestJson('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+  },
+
+  logout(token: string): Promise<{ ok: boolean; auth: AdminAuthStatus }> {
+    return requestJson('/api/auth/logout', { method: 'POST' }, token);
+  },
+
+  changePin(
+    currentPin: string,
+    newPin: string,
+    adminToken: string
+  ): Promise<{ ok: boolean; token: string }> {
+    return requestJson(
+      '/api/auth/change-pin',
+      {
+        method: 'POST',
+        body: JSON.stringify({ currentPin, newPin }),
+      },
+      adminToken
+    );
+  },
+
+  listUserPins(adminToken: string): Promise<{
+    users: UserPinRecord[];
+    requirePinForListeners: boolean;
+  }> {
+    return requestJson('/api/users', {}, adminToken);
+  },
+
+  createUserPin(
+    label: string,
+    pin: string,
+    adminToken: string
+  ): Promise<{
+    user: UserPinRecord;
+    users: UserPinRecord[];
+    requirePinForListeners: boolean;
+  }> {
+    return requestJson(
+      '/api/users',
+      {
+        method: 'POST',
+        body: JSON.stringify({ label, pin }),
+      },
+      adminToken
+    );
+  },
+
+  deleteUserPin(
+    id: string,
+    adminToken: string
+  ): Promise<{
+    ok: boolean;
+    users: UserPinRecord[];
+    requirePinForListeners: boolean;
+  }> {
+    return requestJson(
+      `/api/users/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      adminToken
+    );
+  },
+
+  updateAccessPolicy(
+    requirePinForListeners: boolean,
+    adminToken: string
+  ): Promise<{ requirePinForListeners: boolean }> {
+    return requestJson(
+      '/api/auth/policy',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ requirePinForListeners }),
+      },
+      adminToken
+    );
+  },
+
+  // Radio Stations CRUD
+  createStation(
+    payload: Omit<Station, 'id' | 'sortOrder' | 'createdAt'>,
+    adminToken: string
+  ): Promise<{ station: Station; stations: Station[] }> {
+    return requestJson(
+      '/api/stations',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  updateStation(
+    id: string,
+    payload: Partial<Omit<Station, 'id' | 'sortOrder' | 'createdAt'>>,
+    adminToken: string
+  ): Promise<{ station: Station; stations: Station[] }> {
+    return requestJson(
+      `/api/stations/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  deleteStation(id: string, adminToken: string): Promise<{ ok: boolean; stations: Station[] }> {
+    return requestJson(
+      `/api/stations/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+      adminToken
+    );
+  },
+
+  reorderStations(orderedIds: string[], adminToken: string): Promise<{ stations: Station[] }> {
+    return requestJson(
+      '/api/stations/reorder',
+      {
+        method: 'POST',
+        body: JSON.stringify({ orderedIds }),
+      },
+      adminToken
+    );
+  },
+
+  resetDefaultStations(adminToken: string): Promise<{ stations: Station[] }> {
+    return requestJson('/api/stations/reset-defaults', { method: 'POST' }, adminToken);
+  },
+
+  scanAudioDevices(adminToken: string): Promise<{
+    driverMode: AudioDriverMode;
+    activeAlsaDevice: string;
+    devices: AlsaDevice[];
+  }> {
+    return requestJson('/api/audio/devices', {}, adminToken);
+  },
+
+  updateSettings(
+    patch: Partial<AudioSettings>,
+    adminToken: string
+  ): Promise<{ settings: AudioSettings; state: PlaybackState }> {
+    return requestJson(
+      '/api/settings',
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+      adminToken
+    );
+  },
+};

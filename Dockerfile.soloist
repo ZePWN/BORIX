@@ -1,0 +1,20 @@
+# Multi-arch Debian runtime container for Spotify Soloist on Raspberry Pi (ARMv7 & ARM64)
+# Mount your official Spotify Soloist binary at /usr/local/bin/soloist via docker-compose.yml.
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libasound2 \
+    libasound2-plugins \
+    alsa-utils \
+    libpulse0 \
+    libssl3 \
+    avahi-utils \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /data /usr/local/bin
+
+COPY scripts/soloist-entrypoint.sh /usr/local/bin/soloist-entrypoint.sh
+RUN chmod +x /usr/local/bin/soloist-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/soloist-entrypoint.sh"]
