@@ -30,7 +30,34 @@
 
 ---
 
-## Quick Start on Raspberry Pi (Docker Compose)
+## Quick Start from GitHub Releases (Recommended for Raspberry Pi)
+
+Build the Docker images on your laptop/workstation, attach the `.tar.gz` image archives + `install.sh` to a GitHub Release, and run the interactive installer on your Raspberry Pi (no local building on the Pi):
+
+### On your laptop (cross-build & export release archives)
+
+```bash
+# Example for 64-bit Raspberry Pi OS (use linux/arm/v7 for 32-bit Pi OS)
+docker buildx build --platform linux/arm64 -t borix:latest -f Dockerfile --load .
+docker save borix:latest | gzip > borix-arm64.tar.gz
+
+docker buildx build --platform linux/arm64 -t borix-soloist:latest -f Dockerfile.soloist --load .
+docker save borix-soloist:latest | gzip > borix-soloist-arm64.tar.gz
+```
+
+Upload `borix-arm64.tar.gz`, `borix-soloist-arm64.tar.gz`, and `install.sh` to your [GitHub Release](https://github.com/ZePWN/BORIX/releases).
+
+### On your Raspberry Pi
+
+```bash
+curl -fsSL https://github.com/ZePWN/BORIX/releases/latest/download/install.sh | bash
+```
+
+The interactive installer installs Docker Engine + Compose v2, configures host PipeWire/ALSA audio + user lingering, creates user-owned directories (`~/borix` and `~/.borix-data`), prompts for `APP_URL`, Spotify/Soloist API keys, and optional Cloudflare HTTPS (all skippable), downloads and `docker load`s the matching architecture archives, generates a self-contained `docker-compose.yml` + `Caddyfile`, and starts **BORIX**.
+
+---
+
+## Manual Build on Raspberry Pi (Docker Compose)
 
 ### 1. Install Docker & Docker Compose
 
