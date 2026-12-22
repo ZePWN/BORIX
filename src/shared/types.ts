@@ -158,6 +158,7 @@ export interface SoloistStatus {
   enabled: boolean;
   connected: boolean;
   authenticated: boolean;
+  isActive?: boolean;
   wsUrl: string;
   lastEvent?: string;
   activeContextUri?: string;

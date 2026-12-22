@@ -67,6 +67,7 @@ import {
   renderOAuthCallbackHtml,
   saveSpotifySession,
   setSpotifyShuffleViaWebApi,
+  setSpotifyVolumeViaWebApi,
 } from './server/spotifyOAuth.ts';
 import { store, type StoredTrustedDevice } from './server/store.ts';
 import {
@@ -327,7 +328,60 @@ async function startServer(): Promise<void> {
   // ---------------------------------------------------------------------------
   // Listener Playback Controls (Open on LAN or protected by User/Admin PIN)
   // ---------------------------------------------------------------------------
-  app.post('/api/playback/play', requireListenerAuth, (req: Request, res: Response) => {
+  let spotifySyncTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+  const clearScheduledSpotifySyncs = () => {
+    for (const t of spotifySyncTimers) clearTimeout(t);
+    spotifySyncTimers = [];
+  };
+
+  const syncSpotifyNow = async () => {
+    const current = audioController.getState();
+    if (current.source !== 'spotify') return;
+
+    if (soloistClient.isReadyForControl()) {
+      soloistClient.requestState();
+      soloistClient.requestQueue();
+    }
+
+    if (!hasConnectedSpotifyAccount()) return;
+    try {
+      const data = await fetchSpotifyQueueViaWebApi(undefined, {
+        expectedContextUri: current.spotify.contextUri,
+      });
+      if (data.contextMismatch) {
+        return;
+      }
+      if (audioController.getState().source !== 'spotify') return;
+      audioController.setSpotifyQueue(data.queue, {
+        shuffle: data.shuffle,
+        note: data.filteredToPlaylist
+          ? data.queue.length > 0
+            ? 'Current playlist Up Next'
+            : 'End of current playlist queue'
+          : data.queue.length > 0
+            ? 'Live Spotify queue'
+            : 'Spotify queue is empty',
+        currentTrack: data.currentlyPlaying,
+        contextUri: data.contextUri,
+        isPlaying: data.isPlaying,
+      });
+    } catch {
+      // Ignore transient background sync errors
+    }
+  };
+
+  const scheduleSpotifySync = (delaysMs: number[]) => {
+    clearScheduledSpotifySyncs();
+    for (const delay of delaysMs) {
+      const timer = setTimeout(() => {
+        void syncSpotifyNow();
+      }, delay);
+      spotifySyncTimers.push(timer);
+    }
+  };
+
+  app.post('/api/playback/play', requireListenerAuth, async (req: Request, res: Response) => {
     const stationId = sanitizeText(req.body?.stationId, 80);
     const qualityRaw = req.body?.quality;
     const quality: StreamQuality | undefined =
@@ -339,9 +393,22 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      // Pause Spotify Soloist if active so Raspberry Pi 3.5mm aux/DAC releases cleanly for radio
-      if (audioController.getState().source === 'spotify' && soloistClient.getStatus().connected) {
-        soloistClient.pause();
+      clearScheduledSpotifySyncs();
+      // Pause Spotify on the Raspberry Pi if active so PipeWire/ALSA releases cleanly for radio
+      if (audioController.getState().source === 'spotify') {
+        const settings = store.getSettings();
+        let pausedSoloist = false;
+        if (soloistClient.isReadyForControl()) {
+          const ack = await soloistClient.pauseWithAck();
+          pausedSoloist = ack.ok;
+        }
+        if (!pausedSoloist && hasConnectedSpotifyAccount()) {
+          await controlSpotifyPlaybackViaWebApi(
+            undefined,
+            'pause',
+            settings.spotifyDeviceName
+          ).catch(() => ({ ok: false }));
+        }
       }
       const next = audioController.playStation(stationId, quality);
       res.json({ state: next });
@@ -367,22 +434,78 @@ async function startServer(): Promise<void> {
     const settings = store.getSettings();
 
     if (current.source === 'spotify') {
-      let dispatched = false;
-      if (soloistClient.getStatus().connected) {
-        if (action === 'pause' || action === 'stop') dispatched = soloistClient.pause();
-        else if (action === 'resume') dispatched = soloistClient.resume();
-        else if (action === 'next') dispatched = soloistClient.next();
-        else if (action === 'prev') dispatched = soloistClient.previous();
+      const isBrowserPreviewOnly =
+        current.driverMode === 'browser' &&
+        !soloistClient.isReadyForControl() &&
+        !hasConnectedSpotifyAccount();
+
+      if (!isBrowserPreviewOnly) {
+        let dispatched = false;
+        let lastError: string | undefined;
+
+        if (soloistClient.isReadyForControl()) {
+          if (action === 'resume' && !soloistClient.getStatus().isActive) {
+            await soloistClient.transferWithAck();
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          const ack =
+            action === 'pause' || action === 'stop'
+              ? await soloistClient.pauseWithAck()
+              : action === 'resume'
+                ? await soloistClient.resumeWithAck()
+                : action === 'next'
+                  ? await soloistClient.nextWithAck()
+                  : await soloistClient.previousWithAck();
+          if (ack.ok) {
+            dispatched = true;
+          } else {
+            lastError = ack.error;
+          }
+        }
+
+        if (
+          (!dispatched || action === 'stop') &&
+          hasConnectedSpotifyAccount() &&
+          isTrustedRequestOrigin(req)
+        ) {
+          const webAction = action === 'stop' ? 'pause' : action;
+          const webRes = await controlSpotifyPlaybackViaWebApi(
+            undefined,
+            webAction,
+            settings.spotifyDeviceName
+          ).catch((err) => ({
+            ok: false,
+            error: err instanceof Error ? err.message : 'Spotify Web API control failed.',
+          }));
+          if (webRes.ok) {
+            dispatched = true;
+          } else if (!dispatched) {
+            lastError = webRes.error || lastError;
+          }
+        }
+
+        if (!dispatched && action !== 'stop') {
+          res.status(503).json({
+            error:
+              lastError ||
+              `Could not control Spotify on Raspberry Pi "${settings.spotifyDeviceName}". Ensure Spotify Soloist is running and signed in on your Raspberry Pi.`,
+          });
+          return;
+        }
       }
-      if (!dispatched && hasConnectedSpotifyAccount() && isTrustedRequestOrigin(req)) {
-        const webAction = action === 'stop' ? 'pause' : action;
-        await controlSpotifyPlaybackViaWebApi(undefined, webAction, settings.spotifyDeviceName).catch(
-          () => false
-        );
+
+      if (action === 'stop') {
+        clearScheduledSpotifySyncs();
       }
     }
 
     const next = audioController.controlPlayback(action);
+    if (
+      next.source === 'spotify' &&
+      (action === 'next' || action === 'prev' || action === 'resume' || action === 'pause')
+    ) {
+      scheduleSpotifySync([750, 2000]);
+    }
     res.json({ state: next });
   });
 
@@ -394,8 +517,22 @@ async function startServer(): Promise<void> {
       return;
     }
     const next = audioController.setVolume(volume, muted);
-    if (next.source === 'spotify' && soloistClient.getStatus().connected) {
-      soloistClient.setVolume(next.muted ? 0 : next.volume);
+    if (next.source === 'spotify') {
+      const targetVolume = next.muted ? 0 : next.volume;
+      const settings = store.getSettings();
+      let sentViaSoloist = false;
+      if (soloistClient.isReadyForControl()) {
+        sentViaSoloist = soloistClient.setVolume(targetVolume);
+      }
+      if (hasConnectedSpotifyAccount() && isTrustedRequestOrigin(req)) {
+        if (!sentViaSoloist || !soloistClient.getStatus().isActive) {
+          void setSpotifyVolumeViaWebApi(
+            undefined,
+            targetVolume,
+            settings.spotifyDeviceName
+          ).catch(() => false);
+        }
+      }
     }
     res.json({ state: next });
   });
@@ -575,24 +712,30 @@ async function startServer(): Promise<void> {
     }
 
     const settings = store.getSettings();
-    const soloistStatus = soloistClient.getStatus();
 
     // Always pause internet radio first so Raspberry Pi 3.5mm aux / USB DAC is free for Spotify
     if (audioController.getState().source === 'radio') {
       audioController.controlPlayback('pause');
     }
 
-    // 1. Primary path on Raspberry Pi: dispatch directly to Spotify Soloist local WebSocket
-    if (soloistStatus.connected) {
+    // 1. Primary path on Raspberry Pi: claim Pi ownership via Soloist transfer, then play playlist URI
+    let soloistError: string | undefined;
+    if (soloistClient.isReadyForControl()) {
+      const transferAck = await soloistClient.transferWithAck();
+      if (transferAck.ok) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
       if (typeof requestedShuffle === 'boolean') {
         soloistClient.setShuffle(requestedShuffle);
       }
-      const sent = soloistClient.playPlaylistContext(uriCheck.uri);
-      if (sent) {
+      const playAck = await soloistClient.playPlaylistContextWithAck(uriCheck.uri);
+      if (playAck.ok) {
         if (typeof requestedShuffle === 'boolean' && spotifyConnected) {
-          void setSpotifyShuffleViaWebApi(undefined, requestedShuffle, settings.spotifyDeviceName).catch(
-            () => false
-          );
+          void setSpotifyShuffleViaWebApi(
+            undefined,
+            requestedShuffle,
+            settings.spotifyDeviceName
+          ).catch(() => false);
         }
         const nextState = audioController.handleSpotifyEvent({
           event: 'playing',
@@ -603,7 +746,10 @@ async function startServer(): Promise<void> {
           shuffle: requestedShuffle,
           contextUri: uriCheck.uri,
           contextName: playlistName || undefined,
+          resetQueue: true,
+          queueSourceNote: 'Syncing playlist queue...',
         });
+        scheduleSpotifySync([900, 2300, 4200]);
         res.json({
           ok: true,
           via: 'soloist',
@@ -611,9 +757,10 @@ async function startServer(): Promise<void> {
         });
         return;
       }
+      soloistError = playAck.error;
     }
 
-    // 2. Fallback path: dispatch via Spotify Web API targeting the BORIX Connect receiver
+    // 2. Fallback path: Spotify Web API strictly targeting the Raspberry Pi BORIX receiver
     if (spotifyConnected) {
       try {
         const result = await playPlaylistViaSpotifyWebApi(
@@ -631,7 +778,10 @@ async function startServer(): Promise<void> {
           shuffle: requestedShuffle,
           contextUri: uriCheck.uri,
           contextName: playlistName || undefined,
+          resetQueue: true,
+          queueSourceNote: 'Syncing playlist queue...',
         });
+        scheduleSpotifySync([900, 2300, 4200]);
         res.json({
           ok: true,
           via: 'web_api',
@@ -644,7 +794,8 @@ async function startServer(): Promise<void> {
           error:
             err instanceof Error
               ? err.message
-              : 'Could not start Spotify playback on your Raspberry Pi.',
+              : soloistError ||
+                `Could not start Spotify playback on Raspberry Pi "${settings.spotifyDeviceName}".`,
         });
         return;
       }
@@ -652,7 +803,8 @@ async function startServer(): Promise<void> {
 
     res.status(503).json({
       error:
-        'Spotify Soloist is not connected on this host and no Spotify account is linked. Start Soloist on your Raspberry Pi or connect your Spotify account.',
+        soloistError ||
+        `Raspberry Pi receiver "${settings.spotifyDeviceName}" is offline or not signed in to Spotify Soloist. Start and sign in to Spotify Soloist on your Raspberry Pi first.`,
     });
   });
 
@@ -672,8 +824,9 @@ async function startServer(): Promise<void> {
     const settings = store.getSettings();
     let dispatched = false;
 
-    if (soloistClient.getStatus().connected) {
-      dispatched = soloistClient.setShuffle(enabled);
+    if (soloistClient.isReadyForControl()) {
+      const ack = await soloistClient.setShuffleWithAck(enabled);
+      if (ack.ok) dispatched = true;
     }
 
     if (spotifyConnected) {
@@ -686,6 +839,9 @@ async function startServer(): Promise<void> {
     }
 
     const next = audioController.setSpotifyShuffle(enabled);
+    if (next.source === 'spotify') {
+      scheduleSpotifySync([900, 2200]);
+    }
     res.json({ ok: true, dispatched, state: next });
   });
 
@@ -693,6 +849,9 @@ async function startServer(): Promise<void> {
     const current = audioController.getState();
 
     if (!hasConnectedSpotifyAccount()) {
+      if (soloistClient.isReadyForControl()) {
+        soloistClient.requestQueue();
+      }
       res.json({
         connected: false,
         queue: current.queue,
@@ -700,18 +859,43 @@ async function startServer(): Promise<void> {
         note:
           current.driverMode === 'browser' && current.queue.length > 0
             ? current.queueSourceNote || 'Preview Spotify queue'
-            : 'Connect your Spotify account on the Spotify Connect tab to view the live Up Next queue.',
+            : 'Connect your Spotify account in Back-Office → Spotify to view the live playlist Up Next queue.',
         state: current,
       });
       return;
     }
 
     try {
-      const data = await fetchSpotifyQueueViaWebApi();
+      const data = await fetchSpotifyQueueViaWebApi(undefined, {
+        expectedContextUri: current.spotify.contextUri,
+      });
+
+      // Avoid flashing songs from the previous playlist while Spotify finishes switching contexts
+      if (data.contextMismatch) {
+        res.json({
+          connected: true,
+          syncing: true,
+          queue: current.queue,
+          history: current.history,
+          shuffle: current.spotify.shuffle,
+          note: 'Syncing active playlist queue...',
+          state: current,
+        });
+        return;
+      }
+
       const next = audioController.setSpotifyQueue(data.queue, {
         shuffle: data.shuffle,
-        note: data.queue.length > 0 ? 'Live Spotify queue' : 'Spotify queue is empty',
+        note: data.filteredToPlaylist
+          ? data.queue.length > 0
+            ? 'Current playlist Up Next'
+            : 'End of current playlist queue'
+          : data.queue.length > 0
+            ? 'Live Spotify queue'
+            : 'Spotify queue is empty',
         currentTrack: data.currentlyPlaying,
+        contextUri: data.contextUri,
+        isPlaying: data.isPlaying,
       });
       res.json({
         connected: true,

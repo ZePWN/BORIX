@@ -132,10 +132,14 @@ export const TunerView: React.FC<TunerViewProps> = ({
   const supportsFlac = Boolean(activeStation?.flacStreamUrl) && !isSpotify;
   const shuffleEnabled = Boolean(state.spotify.shuffle);
 
-  // Auto-refresh Spotify queue when Spotify is active and volume is collapsed to show Queue
+  // Debounced auto-refresh of Spotify playlist queue after track/playlist/drawer changes,
+  // plus gentle periodic polling while Spotify is actively playing so Previous & Up Next stay live.
   useEffect(() => {
     if (!isSpotify || !spotifyOAuth.connected) return;
-    void onRefreshSpotifyQueue();
+    const timer = setTimeout(() => {
+      void onRefreshSpotifyQueue();
+    }, 750);
+    return () => clearTimeout(timer);
   }, [
     isSpotify,
     spotifyOAuth.connected,
@@ -144,6 +148,14 @@ export const TunerView: React.FC<TunerViewProps> = ({
     state.spotify.contextUri,
     onRefreshSpotifyQueue,
   ]);
+
+  useEffect(() => {
+    if (!isSpotify || !isPlaying || !spotifyOAuth.connected) return;
+    const interval = setInterval(() => {
+      void onRefreshSpotifyQueue();
+    }, 20_000);
+    return () => clearInterval(interval);
+  }, [isSpotify, isPlaying, spotifyOAuth.connected, onRefreshSpotifyQueue]);
 
   const favoriteCount = useMemo(() => {
     const favStations = stations.filter((s) => s.favorite).length;

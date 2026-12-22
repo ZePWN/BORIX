@@ -429,10 +429,9 @@ export default function App() {
         sessionToken
       );
       setPlaybackState(res.state);
+      const targetName = res.deviceName || settings.spotifyDeviceName || 'BORIX';
       notify(
-        `Playing "${playlist.name}"${options?.shuffle !== false ? ' (Shuffle On)' : ''} via ${
-          res.via === 'soloist' ? 'Spotify Soloist' : 'Spotify Connect'
-        }.`
+        `Playing "${playlist.name}"${options?.shuffle !== false ? ' (Shuffle On)' : ''} on ${targetName}.`
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not start Spotify playlist.');
@@ -458,6 +457,16 @@ export default function App() {
       const res = await borixApi.getSpotifyQueue(sessionToken);
       if (res.state) {
         setPlaybackState(res.state);
+      }
+      if (res.syncing) {
+        setTimeout(() => {
+          void borixApi
+            .getSpotifyQueue(sessionToken)
+            .then((retryRes) => {
+              if (retryRes.state) setPlaybackState(retryRes.state);
+            })
+            .catch(() => {});
+        }, 1400);
       }
     } catch {
       // Ignore transient queue fetch errors

@@ -854,7 +854,14 @@ export class AudioController {
 
   public setSpotifyQueue(
     queue: QueueTrack[],
-    options?: { shuffle?: boolean; note?: string | null; currentTrack?: QueueTrack }
+    options?: {
+      shuffle?: boolean;
+      note?: string | null;
+      currentTrack?: QueueTrack;
+      previousTracks?: QueueTrack[];
+      contextUri?: string;
+      isPlaying?: boolean;
+    }
   ): PlaybackState {
     if (this.state.source === 'spotify') {
       this.state.queue = queue.slice(0, 18);
@@ -866,6 +873,31 @@ export class AudioController {
           ...this.state.spotify,
           shuffle: options.shuffle,
         };
+      }
+      if (options?.contextUri) {
+        this.state.spotify = {
+          ...this.state.spotify,
+          contextUri: options.contextUri,
+        };
+      }
+      if (typeof options?.isPlaying === 'boolean') {
+        this.state.status = options.isPlaying ? 'playing' : 'paused';
+        this.state.spotify = {
+          ...this.state.spotify,
+          event: options.isPlaying ? 'playing' : 'paused',
+        };
+      }
+      if (Array.isArray(options?.previousTracks) && options.previousTracks.length > 0) {
+        const merged: QueueTrack[] = [];
+        const seen = new Set<string>();
+        for (const item of [...options.previousTracks, ...this.state.history]) {
+          const key = `${item.artist.toLowerCase()}::${item.title.toLowerCase()}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(item);
+          if (merged.length >= 15) break;
+        }
+        this.state.history = merged;
       }
       if (options?.currentTrack) {
         const cur = options.currentTrack;
@@ -914,18 +946,20 @@ export class AudioController {
     contextName?: string;
     queue?: QueueTrack[];
     queueSourceNote?: string | null;
+    resetQueue?: boolean;
   }): PlaybackState {
     const settings = store.getSettings();
     const ev = (payload.event || '').toLowerCase().trim();
 
     if (ev === 'volume_changed' && typeof payload.volume === 'number' && Number.isFinite(payload.volume)) {
-      // librespot reports 0..65535 or 0..100
+      // librespot/Soloist reports 0..65535 or 0..100
       const normalized =
         payload.volume > 100
           ? Math.round((payload.volume / 65535) * 100)
           : Math.round(payload.volume);
       this.state.volume = Math.max(0, Math.min(settings.maxVolume, normalized));
       this.state.muted = this.state.volume === 0;
+      this.applyHardwareVolume(this.state.volume, this.state.muted);
       this.emitState();
       return this.getState();
     }
@@ -933,29 +967,47 @@ export class AudioController {
     const takeoverEvents = new Set(['session_connected', 'playing', 'started', 'changed', 'track_changed']);
     if (takeoverEvents.has(ev)) {
       const switchedFromRadio = this.state.source === 'radio';
-      // Automatically stop/pause radio so ALSA hardware is released cleanly for Spotify Connect
+      const contextChanged = Boolean(
+        payload.contextUri &&
+          this.state.spotify.contextUri &&
+          payload.contextUri !== this.state.spotify.contextUri
+      );
+      const shouldResetQueue = Boolean(switchedFromRadio || payload.resetQueue || contextChanged);
+
+      // Automatically stop/pause radio so ALSA/PipeWire hardware is released cleanly for Spotify Connect
       if (settings.autoTakeoverSpotify || switchedFromRadio) {
         this.stopMpvProcess();
         this.stopMetadataPoller();
       }
-      if (switchedFromRadio) {
+      if (shouldResetQueue) {
         this.state.queue = [];
-        this.state.history = [];
+        if (switchedFromRadio || payload.resetQueue) {
+          this.state.history = [];
+        }
       }
 
       const prevSpotify = this.state.spotify;
-      const artist = payload.artist?.trim() || prevSpotify.artist || 'Spotify Connect';
-      const title = payload.title?.trim() || prevSpotify.title || `Streaming to ${settings.spotifyDeviceName}`;
-      const album = payload.album?.trim() || prevSpotify.album;
-      const coverUrl =
-        payload.coverUrl && payload.coverUrl.startsWith('https://')
+      const artist = payload.resetQueue
+        ? payload.artist?.trim() || 'Spotify Connect'
+        : payload.artist?.trim() || prevSpotify.artist || 'Spotify Connect';
+      const title = payload.resetQueue
+        ? payload.title?.trim() || `Streaming to ${settings.spotifyDeviceName}`
+        : payload.title?.trim() || prevSpotify.title || `Streaming to ${settings.spotifyDeviceName}`;
+      const album = payload.resetQueue
+        ? payload.album?.trim()
+        : payload.album?.trim() || prevSpotify.album;
+      const coverUrl = payload.resetQueue
+        ? payload.coverUrl && payload.coverUrl.startsWith('https://')
+          ? payload.coverUrl
+          : undefined
+        : payload.coverUrl && payload.coverUrl.startsWith('https://')
           ? payload.coverUrl
           : prevSpotify.coverUrl;
 
-      // Record previous Spotify song in history when the track changes
+      // Record previous Spotify song in history when the track changes within the same session
       const prevTrack = this.state.track;
       if (
-        !switchedFromRadio &&
+        !shouldResetQueue &&
         prevTrack &&
         prevTrack.title &&
         prevTrack.artist &&
@@ -999,7 +1051,7 @@ export class AudioController {
       if (payload.queueSourceNote !== undefined) {
         this.state.queueSourceNote = payload.queueSourceNote;
       } else if (!this.state.queueSourceNote) {
-        this.state.queueSourceNote = 'Live Spotify queue';
+        this.state.queueSourceNote = 'Current playlist Up Next';
       }
       this.emitState();
       return this.getState();

@@ -255,7 +255,7 @@ export const borixApi = {
   playSpotifyPlaylist(
     payload: { uri: string; name?: string; coverUrl?: string; shuffle?: boolean },
     token?: string | null
-  ): Promise<{ ok: boolean; via: 'soloist' | 'web_api'; state: PlaybackState }> {
+  ): Promise<{ ok: boolean; via: 'soloist' | 'web_api'; deviceName?: string; state: PlaybackState }> {
     return requestJson(
       '/api/spotify/playlists/play',
       {
@@ -282,6 +282,7 @@ export const borixApi = {
 
   getSpotifyQueue(token?: string | null): Promise<{
     connected: boolean;
+    syncing?: boolean;
     queue: PlaybackState['queue'];
     history: PlaybackState['history'];
     shuffle?: boolean;

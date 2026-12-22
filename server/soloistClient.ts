@@ -1,37 +1,89 @@
 import WebSocket from 'ws';
-import type { SoloistStatus } from '../src/shared/types.ts';
+import type { QueueTrack, SoloistStatus } from '../src/shared/types.ts';
 import { audioController } from './audioController.ts';
+
+interface SoloistDecoratedImage {
+  url?: string;
+  uri?: string;
+}
+
+interface SoloistEntityItem {
+  id?: string;
+  uri?: string;
+  entity_type?: string;
+  name?: string;
+  title?: string;
+  artists?: Array<{ name?: string }> | string[];
+  album?:
+    | {
+        name?: string;
+        images?: Array<{ url?: string }>;
+      }
+    | string;
+  cover_url?: string;
+  decorations?: {
+    identity?: {
+      name?: string;
+      title?: string;
+      subtitle?: string;
+      artists?: Array<{ name?: string }> | string[];
+      parent?: { name?: string };
+      album?: { name?: string } | string;
+    };
+    visual_identity?: {
+      image_url?: string;
+      cover_url?: string;
+      images?: SoloistDecoratedImage[];
+      square_cover_image?: SoloistDecoratedImage;
+    };
+  };
+}
+
+interface SoloistQueueEntry {
+  id?: string;
+  source?: string;
+  uri?: string;
+  item?: SoloistEntityItem;
+  track?: SoloistEntityItem;
+}
 
 interface SoloistIncomingMessage {
   type?: string;
   event?: string;
   authenticated?: boolean;
   is_authenticated?: boolean;
+  logged_in?: boolean;
+  state?: string;
   status?: string;
   is_active?: boolean;
   volume?: number;
   shuffle?: boolean;
   shuffle_state?: boolean;
+  options?: {
+    shuffle?: boolean;
+    repeat?: string;
+  };
   message?: string;
+  error?: string | { message?: string };
   context?: {
     uri?: string;
-  };
-  item?: {
     name?: string;
-    title?: string;
-    artists?: Array<{ name?: string }> | string[];
-    album?: {
-      name?: string;
-      images?: Array<{ url?: string }>;
-    } | string;
-    cover_url?: string;
+    decorations?: {
+      identity?: {
+        name?: string;
+      };
+    };
   };
-  track?: {
-    name?: string;
-    artists?: Array<{ name?: string }> | string[];
-    album?: string;
-    cover_url?: string;
-  };
+  item?: SoloistEntityItem;
+  track?: SoloistEntityItem;
+  upcoming?: SoloistQueueEntry[];
+  previous?: SoloistQueueEntry[];
+  queue?: SoloistQueueEntry[];
+}
+
+interface PendingErrorWaiter {
+  resolve: (errorMessage: string | null) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 function getSafeSoloistWsUrl(): string {
@@ -53,7 +105,9 @@ function getSafeSoloistWsUrl(): string {
   return 'ws://127.0.0.1:8080';
 }
 
-function extractArtists(artists: Array<{ name?: string }> | string[] | undefined): string | undefined {
+function extractArtists(
+  artists: Array<{ name?: string }> | string[] | undefined
+): string | undefined {
   if (!Array.isArray(artists) || artists.length === 0) return undefined;
   const names = artists
     .map((entry) => (typeof entry === 'string' ? entry : entry?.name || ''))
@@ -61,11 +115,130 @@ function extractArtists(artists: Array<{ name?: string }> | string[] | undefined
   return names.length > 0 ? names.join(', ') : undefined;
 }
 
+function normalizeImageUrl(url?: string): string | undefined {
+  if (!url || typeof url !== 'string') return undefined;
+  const trimmed = url.trim();
+  if (trimmed.startsWith('https://')) return trimmed;
+  if (trimmed.startsWith('spotify:image:')) {
+    const id = trimmed.slice('spotify:image:'.length).trim();
+    if (/^[a-fA-F0-9]+$/.test(id)) {
+      return `https://i.scdn.co/image/${id}`;
+    }
+  }
+  return undefined;
+}
+
+function extractEntityMetadata(item?: SoloistEntityItem): {
+  uri?: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  coverUrl?: string;
+} {
+  if (!item) return {};
+
+  const identity = item.decorations?.identity;
+  const visual = item.decorations?.visual_identity;
+
+  const title =
+    item.name?.trim() ||
+    item.title?.trim() ||
+    identity?.name?.trim() ||
+    identity?.title?.trim() ||
+    undefined;
+
+  const artist =
+    extractArtists(item.artists) ||
+    extractArtists(identity?.artists) ||
+    identity?.subtitle?.trim() ||
+    undefined;
+
+  const album =
+    typeof item.album === 'string'
+      ? item.album.trim() || undefined
+      : item.album?.name?.trim() ||
+        (typeof identity?.album === 'string'
+          ? identity.album.trim() || undefined
+          : identity?.album?.name?.trim()) ||
+        identity?.parent?.name?.trim() ||
+        undefined;
+
+  const coverCandidate =
+    item.cover_url ||
+    (typeof item.album === 'object' ? item.album?.images?.[0]?.url : undefined) ||
+    visual?.image_url ||
+    visual?.cover_url ||
+    visual?.square_cover_image?.url ||
+    visual?.square_cover_image?.uri ||
+    visual?.images?.[0]?.url ||
+    visual?.images?.[0]?.uri;
+
+  return {
+    uri: item.uri?.trim() || undefined,
+    title,
+    artist,
+    album,
+    coverUrl: normalizeImageUrl(coverCandidate),
+  };
+}
+
+function mapQueueEntries(
+  entries: SoloistQueueEntry[] | undefined,
+  options?: { onlyContextSource?: boolean; excludeUri?: string; excludeTitle?: string }
+): QueueTrack[] {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const results: QueueTrack[] = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry) continue;
+
+    if (options?.onlyContextSource) {
+      const src = (entry.source || '').toLowerCase().trim();
+      // Exclude manually queued leftovers and Spotify autoplay suggestions
+      if (src && src !== 'context') continue;
+    }
+
+    const meta = extractEntityMetadata(entry.item || entry.track);
+    if (!meta.title) continue;
+
+    const uri = meta.uri || entry.uri;
+    if (options?.excludeUri && uri && uri === options.excludeUri) continue;
+    if (
+      options?.excludeTitle &&
+      meta.title.toLowerCase() === options.excludeTitle.toLowerCase()
+    ) {
+      continue;
+    }
+
+    const dedupeKey = uri || `${(meta.artist || '').toLowerCase()}::${meta.title.toLowerCase()}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    results.push({
+      id: entry.id || `${uri || 'sol'}-${i}`,
+      title: meta.title,
+      artist: meta.artist || 'Spotify',
+      album: meta.album,
+      coverUrl: meta.coverUrl,
+      uri,
+    });
+
+    if (results.length >= 18) break;
+  }
+
+  return results;
+}
+
 class SoloistClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private status: SoloistStatus;
   private stopped = false;
+  private lastSentVolume: { value: number; at: number } | null = null;
+  private lastCurrentTrackUri: string | undefined;
+  private pendingErrorWaiters: PendingErrorWaiter[] = [];
 
   constructor() {
     const wsUrl = getSafeSoloistWsUrl();
@@ -74,6 +247,7 @@ class SoloistClient {
       enabled,
       connected: false,
       authenticated: false,
+      isActive: false,
       wsUrl,
       error: null,
     };
@@ -87,8 +261,25 @@ class SoloistClient {
     return { ...this.status };
   }
 
+  public isReadyForControl(): boolean {
+    return Boolean(
+      this.ws &&
+        this.ws.readyState === WebSocket.OPEN &&
+        this.status.connected &&
+        this.status.authenticated
+    );
+  }
+
   private broadcastStatus(): void {
     audioController.broadcast('soloist', this.getStatus());
+  }
+
+  private resolveErrorWaiters(errorMessage: string | null): void {
+    const waiters = this.pendingErrorWaiters.splice(0);
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(errorMessage);
+    }
   }
 
   private scheduleReconnect(): void {
@@ -112,6 +303,8 @@ class SoloistClient {
         this.status.connected = true;
         this.status.error = null;
         this.broadcastStatus();
+        // Hydrate state immediately on connect
+        this.requestState();
       });
 
       socket.on('message', (raw) => {
@@ -133,6 +326,8 @@ class SoloistClient {
         this.ws = null;
         this.status.connected = false;
         this.status.authenticated = false;
+        this.status.isActive = false;
+        this.resolveErrorWaiters('Spotify Soloist WebSocket disconnected.');
         if (wasConnected) {
           this.broadcastStatus();
         }
@@ -151,13 +346,30 @@ class SoloistClient {
     this.status.lastEvent = eventType;
 
     if (eventType === 'auth_state') {
-      this.status.authenticated = Boolean(msg.authenticated ?? msg.is_authenticated);
+      const isAuthed = Boolean(
+        msg.authenticated ??
+          msg.is_authenticated ??
+          msg.logged_in ??
+          (typeof msg.state === 'string' && msg.state.toLowerCase() === 'authenticated')
+      );
+      this.status.authenticated = isAuthed;
+      if (isAuthed) {
+        this.status.error = null;
+        this.requestState();
+      } else {
+        this.status.isActive = false;
+      }
       this.broadcastStatus();
       return;
     }
 
     if (eventType === 'error') {
-      this.status.error = msg.message || 'Spotify Soloist returned an error.';
+      const errMsg =
+        msg.message ||
+        (typeof msg.error === 'string' ? msg.error : msg.error?.message) ||
+        'Spotify Soloist returned an error.';
+      this.status.error = errMsg;
+      this.resolveErrorWaiters(errMsg);
       this.broadcastStatus();
       return;
     }
@@ -166,60 +378,118 @@ class SoloistClient {
       this.status.activeContextUri = msg.context.uri;
     }
 
+    if (typeof msg.is_active === 'boolean') {
+      this.status.isActive = msg.is_active;
+    }
+
+    if (eventType === 'queue_changed' || eventType === 'queue') {
+      const currentState = audioController.getState();
+      if (currentState.source === 'spotify') {
+        const hasPlaylistContext = Boolean(
+          (this.status.activeContextUri || currentState.spotify.contextUri)?.startsWith(
+            'spotify:playlist:'
+          )
+        );
+        const upcoming = mapQueueEntries(msg.upcoming || msg.queue, {
+          onlyContextSource: hasPlaylistContext,
+          excludeUri: this.lastCurrentTrackUri,
+          excludeTitle: currentState.track?.title,
+        });
+        const previous = mapQueueEntries(msg.previous, {
+          onlyContextSource: false,
+          excludeUri: this.lastCurrentTrackUri,
+        });
+        audioController.setSpotifyQueue(upcoming, {
+          note:
+            upcoming.length > 0
+              ? 'Playlist Up Next (Soloist)'
+              : 'End of current playlist queue',
+          previousTracks: previous.length > 0 ? previous : undefined,
+        });
+      }
+      return;
+    }
+
     if (
       eventType === 'playback_state' ||
       eventType === 'playback_changed' ||
       eventType === 'track_changed' ||
-      eventType === 'context_changed'
+      eventType === 'context_changed' ||
+      eventType === 'device_changed'
     ) {
-      const item = msg.item || msg.track;
-      const title = item?.name || (msg.item?.title ?? undefined);
-      const artist = extractArtists(item?.artists);
-      const album =
-        typeof item?.album === 'string'
-          ? item.album
-          : item?.album?.name;
-      const coverUrl =
-        item?.cover_url ||
-        (typeof item?.album === 'object' ? item?.album?.images?.[0]?.url : undefined);
+      this.status.error = null;
+      const meta = extractEntityMetadata(msg.item || msg.track);
+      if (meta.uri) {
+        this.lastCurrentTrackUri = meta.uri;
+      }
 
       const playbackStatus = (msg.status || '').toLowerCase();
       const shuffleVal =
-        typeof msg.shuffle === 'boolean'
-          ? msg.shuffle
-          : typeof msg.shuffle_state === 'boolean'
-            ? msg.shuffle_state
-            : undefined;
-      if (playbackStatus === 'playing' || (eventType === 'track_changed' && msg.is_active !== false)) {
+        typeof msg.options?.shuffle === 'boolean'
+          ? msg.options.shuffle
+          : typeof msg.shuffle === 'boolean'
+            ? msg.shuffle
+            : typeof msg.shuffle_state === 'boolean'
+              ? msg.shuffle_state
+              : undefined;
+
+      const contextName =
+        msg.context?.name?.trim() ||
+        msg.context?.decorations?.identity?.name?.trim() ||
+        undefined;
+
+      if (
+        playbackStatus === 'playing' ||
+        (eventType === 'track_changed' && msg.is_active !== false)
+      ) {
         this.status.authenticated = true;
+        this.status.isActive = msg.is_active !== false;
         audioController.handleSpotifyEvent({
           event: 'playing',
-          title,
-          artist,
-          album,
-          coverUrl,
+          title: meta.title,
+          artist: meta.artist,
+          album: meta.album,
+          coverUrl: meta.coverUrl,
           shuffle: shuffleVal,
           contextUri: msg.context?.uri,
+          contextName,
         });
+        // Keep Soloist queue fresh when tracks or contexts change
+        if (eventType === 'track_changed' || eventType === 'context_changed') {
+          this.requestQueue();
+        }
       } else if (playbackStatus === 'paused') {
+        this.status.authenticated = true;
         audioController.handleSpotifyEvent({
           event: 'paused',
-          title,
-          artist,
-          album,
-          coverUrl,
+          title: meta.title,
+          artist: meta.artist,
+          album: meta.album,
+          coverUrl: meta.coverUrl,
           shuffle: shuffleVal,
           contextUri: msg.context?.uri,
+          contextName,
         });
-      } else if (playbackStatus === 'stopped' || msg.is_active === false) {
-        audioController.handleSpotifyEvent({ event: 'stopped' });
+      } else if (playbackStatus === 'stopped' || playbackStatus === 'idle' || msg.is_active === false) {
+        this.status.isActive = false;
+        if (audioController.getState().source === 'spotify') {
+          audioController.handleSpotifyEvent({ event: 'stopped' });
+        }
       }
 
       if (typeof msg.volume === 'number' && Number.isFinite(msg.volume)) {
-        audioController.handleSpotifyEvent({
-          event: 'volume_changed',
-          volume: msg.volume,
-        });
+        const normalized =
+          msg.volume > 100 ? Math.round((msg.volume / 65535) * 100) : Math.round(msg.volume);
+        const recentlySent =
+          this.lastSentVolume &&
+          Date.now() - this.lastSentVolume.at < 900 &&
+          Math.abs(this.lastSentVolume.value - normalized) <= 2;
+        if (!recentlySent) {
+          audioController.handleSpotifyEvent({
+            event: 'volume_changed',
+            volume: normalized,
+          });
+        }
       }
 
       this.broadcastStatus();
@@ -230,44 +500,130 @@ class SoloistClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    this.ws.send(JSON.stringify({ type: 'command', ...payload }));
-    return true;
+    try {
+      this.ws.send(JSON.stringify({ type: 'command', ...payload }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Sends a Soloist WebSocket command and waits briefly to detect if Soloist
+   * immediately responds with an `error` frame (e.g., unsupported command or unauthenticated).
+   */
+  public async sendCommandWithAck(
+    payload: Record<string, unknown>,
+    ackWindowMs = 350
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.isReadyForControl()) {
+      return { ok: false, error: 'Spotify Soloist is not connected and authenticated.' };
+    }
+    const sent = this.sendCommand(payload);
+    if (!sent) {
+      return { ok: false, error: 'Failed to send command to Spotify Soloist.' };
+    }
+
+    const errMsg = await new Promise<string | null>((resolve) => {
+      const waiter: PendingErrorWaiter = {
+        resolve,
+        timer: setTimeout(() => {
+          const idx = this.pendingErrorWaiters.indexOf(waiter);
+          if (idx !== -1) this.pendingErrorWaiters.splice(idx, 1);
+          resolve(null);
+        }, ackWindowMs),
+      };
+      this.pendingErrorWaiters.push(waiter);
+    });
+
+    if (errMsg) {
+      return { ok: false, error: errMsg };
+    }
+    return { ok: true };
+  }
+
+  public transfer(): boolean {
+    return this.sendCommand({ command: 'transfer' });
+  }
+
+  public transferWithAck(): Promise<{ ok: boolean; error?: string }> {
+    return this.sendCommandWithAck({ command: 'transfer' }, 350);
   }
 
   public playPlaylistContext(contextUri: string): boolean {
     return this.sendCommand({
       command: 'play',
-      context: { uri: contextUri },
+      uri: contextUri,
     });
+  }
+
+  public playPlaylistContextWithAck(contextUri: string): Promise<{ ok: boolean; error?: string }> {
+    return this.sendCommandWithAck(
+      {
+        command: 'play',
+        uri: contextUri,
+      },
+      450
+    );
   }
 
   public resume(): boolean {
     return this.sendCommand({ command: 'play' });
   }
 
+  public resumeWithAck(): Promise<{ ok: boolean; error?: string }> {
+    return this.sendCommandWithAck({ command: 'play' }, 350);
+  }
+
   public pause(): boolean {
     return this.sendCommand({ command: 'pause' });
   }
 
+  public pauseWithAck(): Promise<{ ok: boolean; error?: string }> {
+    return this.sendCommandWithAck({ command: 'pause' }, 350);
+  }
+
   public next(): boolean {
-    return this.sendCommand({ command: 'next' });
+    return this.sendCommand({ command: 'skip_next' });
+  }
+
+  public nextWithAck(): Promise<{ ok: boolean; error?: string }> {
+    return this.sendCommandWithAck({ command: 'skip_next' }, 350);
   }
 
   public previous(): boolean {
-    return this.sendCommand({ command: 'previous' });
+    return this.sendCommand({ command: 'skip_prev' });
+  }
+
+  public previousWithAck(): Promise<{ ok: boolean; error?: string }> {
+    return this.sendCommandWithAck({ command: 'skip_prev' }, 350);
   }
 
   public setVolume(volumePercent: number): boolean {
     const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
+    this.lastSentVolume = { value: clamped, at: Date.now() };
     return this.sendCommand({ command: 'set_volume', volume: clamped });
   }
 
   public setShuffle(enabled: boolean): boolean {
-    return this.sendCommand({ command: 'shuffle', enabled, state: enabled });
+    return this.sendCommand({ command: 'set_shuffle', enabled });
+  }
+
+  public setShuffleWithAck(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
+    return this.sendCommandWithAck({ command: 'set_shuffle', enabled }, 350);
+  }
+
+  public requestState(): boolean {
+    return this.sendCommand({ command: 'get_state' });
+  }
+
+  public requestQueue(): boolean {
+    return this.sendCommand({ command: 'get_queue' });
   }
 
   public shutdown(): void {
     this.stopped = true;
+    this.resolveErrorWaiters('Shutting down');
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

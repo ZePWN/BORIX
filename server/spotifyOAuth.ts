@@ -371,40 +371,151 @@ export async function fetchUserSpotifyPlaylists(
     }));
 }
 
-async function resolveSpotifyDeviceId(
-  token: string,
-  preferredDeviceName: string
-): Promise<{ deviceId?: string; deviceName: string }> {
-  const devResp = await fetch('https://api.spotify.com/v1/me/player/devices', {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    },
+interface SpotifyTrackBrief {
+  id: string;
+  title: string;
+  artist: string;
+  album?: string;
+  coverUrl?: string;
+  uri?: string;
+}
+
+interface PlaylistTracksCacheEntry {
+  uriSet: Set<string>;
+  orderedTracks: SpotifyTrackBrief[];
+  fetchedAt: number;
+}
+
+const PLAYLIST_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function getPlaylistTrackCache(): Map<string, PlaylistTracksCacheEntry> {
+  const g = globalThis as typeof globalThis & {
+    __borixSpotifyPlaylistTrackCache?: Map<string, PlaylistTracksCacheEntry>;
+  };
+  return (g.__borixSpotifyPlaylistTrackCache ??= new Map());
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractPlaylistIdFromUri(uri?: string | null): string | null {
+  if (!uri) return null;
+  const match = uri.trim().match(/^spotify:playlist:([a-zA-Z0-9]{10,40})$/);
+  return match ? match[1] : null;
+}
+
+async function spotifyApiFetch(
+  url: string,
+  init: RequestInit = {},
+  sessionId?: string
+): Promise<{ resp: globalThis.Response; token: string } | null> {
+  let token = await getValidSpotifyAccessToken(sessionId);
+  if (!token) return null;
+
+  const buildHeaders = (accessToken: string): Record<string, string> => ({
+    Accept: 'application/json',
+    ...((init.headers as Record<string, string> | undefined) || {}),
+    Authorization: `Bearer ${accessToken}`,
   });
 
-  let targetDeviceId: string | undefined;
-  let matchedDeviceName = preferredDeviceName;
+  let resp = await fetch(url, {
+    ...init,
+    headers: buildHeaders(token),
+  });
 
-  if (devResp.ok) {
-    const devData = (await devResp.json()) as {
-      devices?: Array<{ id?: string; name?: string; is_active?: boolean }>;
-    };
-    const devices = devData.devices || [];
-    const exactMatch = devices.find(
-      (d) => d.name && d.name.toLowerCase() === preferredDeviceName.toLowerCase()
-    );
-    const partialMatch = devices.find(
-      (d) => d.name && d.name.toLowerCase().includes('borix')
-    );
-    const activeDevice = devices.find((d) => d.is_active);
-    const chosen = exactMatch || partialMatch || activeDevice || devices[0];
-    if (chosen?.id) {
-      targetDeviceId = chosen.id;
-      matchedDeviceName = chosen.name || preferredDeviceName;
+  if (resp.status === 401) {
+    const refreshed = await getValidSpotifyAccessToken(sessionId, { forceRefresh: true });
+    if (refreshed) {
+      token = refreshed;
+      resp = await fetch(url, {
+        ...init,
+        headers: buildHeaders(token),
+      });
     }
   }
 
-  return { deviceId: targetDeviceId, deviceName: matchedDeviceName };
+  return { resp, token };
+}
+
+interface ResolvedPiDevice {
+  deviceId: string;
+  deviceName: string;
+  isActive: boolean;
+}
+
+/**
+ * Strictly resolves ONLY the Raspberry Pi (BORIX) Spotify Connect receiver.
+ * Never falls back to a phone, desktop, or last-used third-party device.
+ */
+async function resolveRaspberryPiDevice(
+  sessionId: string | undefined,
+  preferredDeviceName: string
+): Promise<{ device: ResolvedPiDevice | null; availableNames: string[] }> {
+  const result = await spotifyApiFetch(
+    'https://api.spotify.com/v1/me/player/devices',
+    { method: 'GET' },
+    sessionId
+  );
+  if (!result || !result.resp.ok) {
+    return { device: null, availableNames: [] };
+  }
+
+  const devData = (await result.resp.json().catch(() => ({}))) as {
+    devices?: Array<{ id?: string; name?: string; is_active?: boolean; type?: string }>;
+  };
+  const devices = (devData.devices || []).filter((d) => Boolean(d?.id && d?.name));
+  const availableNames = devices.map((d) => d.name!).filter(Boolean);
+
+  const preferredLower = preferredDeviceName.trim().toLowerCase();
+
+  // 1. Exact case-insensitive match for configured device name (e.g. "BORIX")
+  const exactMatch = devices.find((d) => d.name!.trim().toLowerCase() === preferredLower);
+  // 2. Partial match containing "borix" or configured device name (>= 3 chars)
+  const partialMatch = devices.find((d) => {
+    const lower = d.name!.trim().toLowerCase();
+    if (lower.includes('borix')) return true;
+    return preferredLower.length >= 3 && lower.includes(preferredLower);
+  });
+
+  const chosen = exactMatch || partialMatch;
+  if (!chosen?.id) {
+    return { device: null, availableNames };
+  }
+
+  return {
+    device: {
+      deviceId: chosen.id,
+      deviceName: chosen.name || preferredDeviceName,
+      isActive: Boolean(chosen.is_active),
+    },
+    availableNames,
+  };
+}
+
+function buildPiOfflineError(preferredDeviceName: string, availableNames: string[]): string {
+  const seenSuffix =
+    availableNames.length > 0
+      ? ` (Spotify currently sees: ${availableNames.slice(0, 3).join(', ')})`
+      : '';
+  return `Raspberry Pi receiver "${preferredDeviceName}" is offline or not signed in to Spotify Connect${seenSuffix}. Start or sign in to Spotify Soloist on your Raspberry Pi first.`;
+}
+
+async function transferPlaybackToDevice(
+  sessionId: string | undefined,
+  deviceId: string,
+  play: boolean
+): Promise<boolean> {
+  const result = await spotifyApiFetch(
+    'https://api.spotify.com/v1/me/player',
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_ids: [deviceId], play }),
+    },
+    sessionId
+  );
+  return Boolean(result && (result.resp.ok || result.resp.status === 204));
 }
 
 export async function setSpotifyShuffleViaWebApi(
@@ -412,33 +523,72 @@ export async function setSpotifyShuffleViaWebApi(
   enabled: boolean,
   preferredDeviceName: string
 ): Promise<boolean> {
-  const token = await getValidSpotifyAccessToken(sessionId);
-  if (!token) return false;
+  const { device } = await resolveRaspberryPiDevice(sessionId, preferredDeviceName);
+  if (!device) return false;
 
-  const { deviceId } = await resolveSpotifyDeviceId(token, preferredDeviceName);
-  const params = new URLSearchParams({ state: enabled ? 'true' : 'false' });
-  if (deviceId) params.set('device_id', deviceId);
-
-  const resp = await fetch(`https://api.spotify.com/v1/me/player/shuffle?${params.toString()}`, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  const params = new URLSearchParams({
+    state: enabled ? 'true' : 'false',
+    device_id: device.deviceId,
   });
 
-  return resp.ok || resp.status === 204;
+  const result = await spotifyApiFetch(
+    `https://api.spotify.com/v1/me/player/shuffle?${params.toString()}`,
+    { method: 'PUT' },
+    sessionId
+  );
+
+  return Boolean(result && (result.resp.ok || result.resp.status === 204));
+}
+
+export async function setSpotifyVolumeViaWebApi(
+  sessionId: string | undefined,
+  volumePercent: number,
+  preferredDeviceName: string
+): Promise<boolean> {
+  const { device } = await resolveRaspberryPiDevice(sessionId, preferredDeviceName);
+  if (!device) return false;
+
+  const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
+  const params = new URLSearchParams({
+    volume_percent: String(clamped),
+    device_id: device.deviceId,
+  });
+
+  const result = await spotifyApiFetch(
+    `https://api.spotify.com/v1/me/player/volume?${params.toString()}`,
+    { method: 'PUT' },
+    sessionId
+  );
+
+  return Boolean(result && (result.resp.ok || result.resp.status === 204));
 }
 
 export async function controlSpotifyPlaybackViaWebApi(
   sessionId: string | undefined,
   action: 'pause' | 'resume' | 'next' | 'prev',
   preferredDeviceName: string
-): Promise<boolean> {
-  const token = await getValidSpotifyAccessToken(sessionId);
-  if (!token) return false;
+): Promise<{ ok: boolean; error?: string; deviceName?: string }> {
+  const { device, availableNames } = await resolveRaspberryPiDevice(
+    sessionId,
+    preferredDeviceName
+  );
+  if (!device) {
+    return {
+      ok: false,
+      error: buildPiOfflineError(preferredDeviceName, availableNames),
+    };
+  }
 
-  const { deviceId } = await resolveSpotifyDeviceId(token, preferredDeviceName);
-  const query = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
+  const query = `?device_id=${encodeURIComponent(device.deviceId)}`;
+
+  // If resuming while the Raspberry Pi is not yet the active Spotify Connect device,
+  // explicitly transfer playback to the Pi with play: true so audio never resumes on a phone/laptop.
+  if (action === 'resume' && !device.isActive) {
+    const transferred = await transferPlaybackToDevice(sessionId, device.deviceId, true);
+    if (transferred) {
+      return { ok: true, deviceName: device.deviceName };
+    }
+  }
 
   let url = '';
   let method: 'PUT' | 'POST' = 'PUT';
@@ -456,56 +606,169 @@ export async function controlSpotifyPlaybackViaWebApi(
     method = 'POST';
   }
 
-  const resp = await fetch(url, {
-    method,
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  return resp.ok || resp.status === 204;
+  const attempt = await spotifyApiFetch(url, { method }, sessionId);
+  if (!attempt) {
+    return { ok: false, error: 'Spotify account is not connected.' };
+  }
+
+  if (attempt.resp.ok || attempt.resp.status === 204) {
+    return { ok: true, deviceName: device.deviceName };
+  }
+
+  // If the Pi wasn't active yet when next/prev/resume was clicked, transfer to Pi and retry once
+  if (
+    (attempt.resp.status === 404 || attempt.resp.status === 403) &&
+    action !== 'pause' &&
+    !device.isActive
+  ) {
+    const transferred = await transferPlaybackToDevice(sessionId, device.deviceId, false);
+    if (transferred) {
+      await sleep(350);
+      const retry = await spotifyApiFetch(url, { method }, sessionId);
+      if (retry && (retry.resp.ok || retry.resp.status === 204)) {
+        return { ok: true, deviceName: device.deviceName };
+      }
+    }
+  }
+
+  // Pausing an already-paused Spotify Connect receiver returns 403 Restriction violated — treat gracefully
+  if (action === 'pause' && attempt.resp.status === 403) {
+    const errText = await attempt.resp.text().catch(() => '');
+    if (errText.toLowerCase().includes('restriction')) {
+      return { ok: true, deviceName: device.deviceName };
+    }
+  }
+
+  const errBody = await attempt.resp.text().catch(() => '');
+  return {
+    ok: false,
+    error: `Spotify ${action} failed (${attempt.resp.status})${
+      errBody ? `: ${errBody.slice(0, 120)}` : ''
+    }`,
+  };
 }
 
-export async function fetchSpotifyQueueViaWebApi(sessionId?: string): Promise<{
-  currentlyPlaying?: {
-    id: string;
-    title: string;
-    artist: string;
-    album?: string;
-    coverUrl?: string;
-    uri?: string;
+interface SpotifyApiTrackItem {
+  id?: string;
+  name?: string;
+  uri?: string;
+  artists?: Array<{ name?: string }>;
+  album?: { name?: string; images?: Array<{ url?: string }> };
+  show?: { name?: string; images?: Array<{ url?: string }> };
+  images?: Array<{ url?: string }>;
+}
+
+function mapSpotifyTrackItem(item: SpotifyApiTrackItem, index: number): SpotifyTrackBrief {
+  const coverCandidate =
+    item.album?.images?.[1]?.url ||
+    item.album?.images?.[0]?.url ||
+    item.images?.[0]?.url ||
+    item.show?.images?.[0]?.url;
+  return {
+    id: `${item.id || item.uri || 'sp'}-${index}`,
+    title: item.name || 'Unknown Track',
+    artist:
+      (item.artists || [])
+        .map((a) => a.name || '')
+        .filter(Boolean)
+        .join(', ') ||
+      item.show?.name ||
+      'Spotify',
+    album: item.album?.name || undefined,
+    coverUrl:
+      coverCandidate && coverCandidate.startsWith('https://') ? coverCandidate : undefined,
+    uri: item.uri || undefined,
   };
-  queue: Array<{
-    id: string;
-    title: string;
-    artist: string;
-    album?: string;
-    coverUrl?: string;
-    uri?: string;
-  }>;
+}
+
+async function fetchPlaylistTrackFilter(
+  playlistUri: string,
+  sessionId?: string
+): Promise<PlaylistTracksCacheEntry | null> {
+  const playlistId = extractPlaylistIdFromUri(playlistUri);
+  if (!playlistId) return null;
+
+  const cache = getPlaylistTrackCache();
+  const existing = cache.get(playlistId);
+  if (existing && Date.now() - existing.fetchedAt < PLAYLIST_CACHE_TTL_MS) {
+    return existing;
+  }
+
+  const uriSet = new Set<string>();
+  const orderedTracks: SpotifyTrackBrief[] = [];
+  let nextUrl: string | null =
+    `https://api.spotify.com/v1/playlists/${encodeURIComponent(
+      playlistId
+    )}/tracks?limit=100&fields=items(track(id,uri,name,artists(name),album(name,images))),next`;
+  let pages = 0;
+
+  try {
+    while (nextUrl && pages < 5) {
+      pages += 1;
+      const res = await spotifyApiFetch(nextUrl, { method: 'GET' }, sessionId);
+      if (!res || !res.resp.ok) break;
+      const json = (await res.resp.json().catch(() => ({}))) as {
+        items?: Array<{ track?: SpotifyApiTrackItem | null }>;
+        next?: string | null;
+      };
+      for (const entry of json.items || []) {
+        const track = entry?.track;
+        if (!track?.uri || !track.name) continue;
+        uriSet.add(track.uri);
+        orderedTracks.push(mapSpotifyTrackItem(track, orderedTracks.length));
+      }
+      nextUrl =
+        typeof json.next === 'string' && json.next.startsWith('https://api.spotify.com/')
+          ? json.next
+          : null;
+    }
+  } catch {
+    // Ignore transient playlist fetch errors
+  }
+
+  if (uriSet.size === 0) return null;
+
+  // Cap cache size to avoid unbounded memory usage on Raspberry Pi
+  if (cache.size > 30) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey) cache.delete(oldestKey);
+  }
+
+  const entry: PlaylistTracksCacheEntry = {
+    uriSet,
+    orderedTracks,
+    fetchedAt: Date.now(),
+  };
+  cache.set(playlistId, entry);
+  return entry;
+}
+
+export async function fetchSpotifyQueueViaWebApi(
+  sessionId?: string,
+  options?: { expectedContextUri?: string }
+): Promise<{
+  currentlyPlaying?: SpotifyTrackBrief;
+  queue: SpotifyTrackBrief[];
   shuffle?: boolean;
+  contextUri?: string;
+  isPlaying?: boolean;
+  deviceName?: string;
+  contextMismatch?: boolean;
+  filteredToPlaylist?: boolean;
 }> {
-  let token = await getValidSpotifyAccessToken(sessionId);
-  if (!token) {
+  const [queueCall, playerCall] = await Promise.all([
+    spotifyApiFetch('https://api.spotify.com/v1/me/player/queue', { method: 'GET' }, sessionId),
+    spotifyApiFetch('https://api.spotify.com/v1/me/player', { method: 'GET' }, sessionId).catch(
+      () => null
+    ),
+  ]);
+
+  if (!queueCall) {
     throw new Error('Connect your Spotify account to view the live Up Next queue.');
   }
 
-  const fetchPair = (accessToken: string) =>
-    Promise.all([
-      fetch('https://api.spotify.com/v1/me/player/queue', {
-        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-      }),
-      fetch('https://api.spotify.com/v1/me/player', {
-        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-      }).catch(() => null),
-    ]);
-
-  let [queueResp, playerResp] = await fetchPair(token);
-
-  if (queueResp.status === 401) {
-    const refreshed = await getValidSpotifyAccessToken(sessionId, { forceRefresh: true });
-    if (refreshed) {
-      token = refreshed;
-      [queueResp, playerResp] = await fetchPair(token);
-    }
-  }
+  const queueResp = queueCall.resp;
+  const playerResp = playerCall?.resp ?? null;
 
   if (queueResp.status === 401) {
     if (!hasConnectedSpotifyAccount()) {
@@ -518,67 +781,157 @@ export async function fetchSpotifyQueueViaWebApi(sessionId?: string): Promise<{
     throw new Error(`Spotify queue unavailable (${queueResp.status}).`);
   }
 
-  interface SpotifyTrackItem {
-    id?: string;
-    name?: string;
-    uri?: string;
-    artists?: Array<{ name?: string }>;
-    album?: { name?: string; images?: Array<{ url?: string }> };
-    show?: { name?: string; images?: Array<{ url?: string }> };
-    images?: Array<{ url?: string }>;
-  }
-
-  const mapItem = (item: SpotifyTrackItem, index: number) => {
-    const coverCandidate =
-      item.album?.images?.[1]?.url ||
-      item.album?.images?.[0]?.url ||
-      item.images?.[0]?.url ||
-      item.show?.images?.[0]?.url;
-    return {
-      id: `${item.id || item.uri || 'sp'}-${index}`,
-      title: item.name || 'Unknown Track',
-      artist:
-        (item.artists || [])
-          .map((a) => a.name || '')
-          .filter(Boolean)
-          .join(', ') ||
-        item.show?.name ||
-        'Spotify',
-      album: item.album?.name || undefined,
-      coverUrl:
-        coverCandidate && coverCandidate.startsWith('https://') ? coverCandidate : undefined,
-      uri: item.uri || undefined,
-    };
-  };
-
   const data = (await queueResp.json()) as {
-    currently_playing?: SpotifyTrackItem | null;
-    queue?: SpotifyTrackItem[];
+    currently_playing?: SpotifyApiTrackItem | null;
+    queue?: SpotifyApiTrackItem[];
   };
 
   let shuffle: boolean | undefined;
+  let playerContextUri: string | undefined;
+  let isPlaying: boolean | undefined;
+  let deviceName: string | undefined;
+
   if (playerResp && playerResp.ok && playerResp.status !== 204) {
     try {
-      const playerJson = (await playerResp.json()) as { shuffle_state?: boolean };
+      const playerJson = (await playerResp.json()) as {
+        shuffle_state?: boolean;
+        is_playing?: boolean;
+        context?: { uri?: string } | null;
+        device?: { name?: string } | null;
+      };
       if (typeof playerJson.shuffle_state === 'boolean') {
         shuffle = playerJson.shuffle_state;
+      }
+      if (typeof playerJson.is_playing === 'boolean') {
+        isPlaying = playerJson.is_playing;
+      }
+      if (typeof playerJson.context?.uri === 'string' && playerJson.context.uri.trim()) {
+        playerContextUri = playerJson.context.uri.trim();
+      }
+      if (typeof playerJson.device?.name === 'string' && playerJson.device.name.trim()) {
+        deviceName = playerJson.device.name.trim();
       }
     } catch {
       // Ignore optional player state parse error
     }
   }
 
-  const queue = (data.queue || [])
-    .filter((item) => Boolean(item && item.name))
-    .slice(0, 18)
-    .map((item, idx) => mapItem(item, idx));
+  const expectedPlaylistUri = extractPlaylistIdFromUri(options?.expectedContextUri)
+    ? options?.expectedContextUri?.trim()
+    : undefined;
+
+  // If BORIX just launched a specific playlist and Spotify's /me/player still reports
+  // a different context (propagation lag), do NOT leak tracks from the previous playlist!
+  if (expectedPlaylistUri && playerContextUri && playerContextUri !== expectedPlaylistUri) {
+    return {
+      currentlyPlaying: undefined,
+      queue: [],
+      shuffle,
+      contextUri: playerContextUri,
+      isPlaying,
+      deviceName,
+      contextMismatch: true,
+      filteredToPlaylist: true,
+    };
+  }
 
   const currentlyPlaying =
     data.currently_playing && data.currently_playing.name
-      ? mapItem(data.currently_playing, 0)
+      ? mapSpotifyTrackItem(data.currently_playing, 0)
       : undefined;
 
-  return { currentlyPlaying, queue, shuffle };
+  const activePlaylistUri = extractPlaylistIdFromUri(playerContextUri)
+    ? playerContextUri
+    : expectedPlaylistUri;
+
+  const rawQueue = (data.queue || [])
+    .filter((item) => Boolean(item && item.name))
+    .map((item, idx) => mapSpotifyTrackItem(item, idx));
+
+  const dedupeQueue = (items: SpotifyTrackBrief[], current?: SpotifyTrackBrief): SpotifyTrackBrief[] => {
+    const seen = new Set<string>();
+    const out: SpotifyTrackBrief[] = [];
+    for (const track of items) {
+      if (current?.uri && track.uri && track.uri === current.uri) continue;
+      if (
+        current &&
+        track.title.toLowerCase() === current.title.toLowerCase() &&
+        track.artist.toLowerCase() === current.artist.toLowerCase()
+      ) {
+        continue;
+      }
+      const key = track.uri || `${track.artist.toLowerCase()}::${track.title.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(track);
+      if (out.length >= 18) break;
+    }
+    return out;
+  };
+
+  if (activePlaylistUri) {
+    const playlistFilter = await fetchPlaylistTrackFilter(activePlaylistUri, sessionId);
+    if (playlistFilter) {
+      // If Spotify hasn't reported playerContextUri yet AND currentlyPlaying isn't in the
+      // newly selected playlist, treat as propagation lag rather than showing wrong songs.
+      if (
+        expectedPlaylistUri &&
+        !playerContextUri &&
+        currentlyPlaying?.uri &&
+        !playlistFilter.uriSet.has(currentlyPlaying.uri)
+      ) {
+        return {
+          currentlyPlaying: undefined,
+          queue: [],
+          shuffle,
+          contextUri: playerContextUri,
+          isPlaying,
+          deviceName,
+          contextMismatch: true,
+          filteredToPlaylist: true,
+        };
+      }
+
+      const strictlyInPlaylist = dedupeQueue(
+        rawQueue.filter((item) => Boolean(item.uri && playlistFilter.uriSet.has(item.uri))),
+        currentlyPlaying
+      );
+
+      // If Spotify's queue endpoint returned empty while playing sequentially (shuffle off),
+      // derive the exact upcoming tracks from the playlist order after the current track.
+      let finalQueue = strictlyInPlaylist;
+      if (finalQueue.length === 0 && shuffle === false && currentlyPlaying?.uri) {
+        const curIdx = playlistFilter.orderedTracks.findIndex(
+          (t) => t.uri === currentlyPlaying.uri
+        );
+        if (curIdx !== -1) {
+          finalQueue = playlistFilter.orderedTracks.slice(curIdx + 1, curIdx + 19);
+        }
+      }
+
+      return {
+        currentlyPlaying,
+        queue: finalQueue,
+        shuffle,
+        contextUri: playerContextUri || activePlaylistUri,
+        isPlaying,
+        deviceName,
+        contextMismatch: false,
+        filteredToPlaylist: true,
+      };
+    }
+  }
+
+  return {
+    currentlyPlaying,
+    queue: dedupeQueue(rawQueue, currentlyPlaying),
+    shuffle,
+    contextUri: playerContextUri,
+    isPlaying,
+    deviceName,
+    contextMismatch: false,
+    filteredToPlaylist: false,
+  };
 }
 
 export async function playPlaylistViaSpotifyWebApi(
@@ -586,49 +939,61 @@ export async function playPlaylistViaSpotifyWebApi(
   contextUri: string,
   preferredDeviceName: string,
   options?: { shuffle?: boolean }
-): Promise<{ deviceName: string; shuffleApplied: boolean }> {
-  const token = await getValidSpotifyAccessToken(sessionId);
-  if (!token) {
-    throw new Error('Spotify account is not connected.');
-  }
-
-  const { deviceId: targetDeviceId, deviceName: matchedDeviceName } = await resolveSpotifyDeviceId(
-    token,
+): Promise<{ deviceName: string; deviceId: string; shuffleApplied: boolean }> {
+  const { device, availableNames } = await resolveRaspberryPiDevice(
+    sessionId,
     preferredDeviceName
   );
+  if (!device) {
+    throw new Error(buildPiOfflineError(preferredDeviceName, availableNames));
+  }
 
-  const query = targetDeviceId ? `?device_id=${encodeURIComponent(targetDeviceId)}` : '';
+  // Always transfer Spotify Connect playback onto the Raspberry Pi FIRST so audio
+  // starts on BORIX instead of resuming on whatever phone/laptop was last used.
+  const transferred = await transferPlaybackToDevice(sessionId, device.deviceId, false);
+  if (transferred) {
+    await sleep(350);
+  }
+
+  const query = `?device_id=${encodeURIComponent(device.deviceId)}`;
   let shuffleApplied = false;
 
   if (typeof options?.shuffle === 'boolean') {
-    const shuffleParams = new URLSearchParams({ state: options.shuffle ? 'true' : 'false' });
-    if (targetDeviceId) shuffleParams.set('device_id', targetDeviceId);
-    const shufResp = await fetch(
+    const shuffleParams = new URLSearchParams({
+      state: options.shuffle ? 'true' : 'false',
+      device_id: device.deviceId,
+    });
+    const shufRes = await spotifyApiFetch(
       `https://api.spotify.com/v1/me/player/shuffle?${shuffleParams.toString()}`,
-      {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}` },
-      }
+      { method: 'PUT' },
+      sessionId
     ).catch(() => null);
-    shuffleApplied = Boolean(shufResp && (shufResp.ok || shufResp.status === 204));
+    shuffleApplied = Boolean(shufRes && (shufRes.resp.ok || shufRes.resp.status === 204));
   }
 
-  const playResp = await fetch(`https://api.spotify.com/v1/me/player/play${query}`, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
+  const playCall = await spotifyApiFetch(
+    `https://api.spotify.com/v1/me/player/play${query}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context_uri: contextUri }),
     },
-    body: JSON.stringify({ context_uri: contextUri }),
-  });
+    sessionId
+  );
+
+  if (!playCall) {
+    throw new Error('Spotify account is not connected.');
+  }
+
+  const playResp = playCall.resp;
 
   if (playResp.status === 404) {
-    throw new Error(
-      `No active Spotify Connect device named "${preferredDeviceName}" was found. Ensure Spotify Soloist is running on your Raspberry Pi.`
-    );
+    throw new Error(buildPiOfflineError(preferredDeviceName, availableNames));
   }
   if (playResp.status === 403) {
-    throw new Error('Spotify Premium or an active Soloist session is required to trigger remote playback.');
+    throw new Error(
+      'Spotify Premium or an active Soloist session on your Raspberry Pi is required to trigger remote playback.'
+    );
   }
   if (!playResp.ok && playResp.status !== 204) {
     const errText = await playResp.text().catch(() => '');
@@ -637,19 +1002,19 @@ export async function playPlaylistViaSpotifyWebApi(
 
   // Some Spotify Connect devices only accept shuffle after playback starts; ensure it's applied
   if (typeof options?.shuffle === 'boolean' && !shuffleApplied) {
-    const shuffleParams = new URLSearchParams({ state: options.shuffle ? 'true' : 'false' });
-    if (targetDeviceId) shuffleParams.set('device_id', targetDeviceId);
-    const retryResp = await fetch(
+    const shuffleParams = new URLSearchParams({
+      state: options.shuffle ? 'true' : 'false',
+      device_id: device.deviceId,
+    });
+    const retryRes = await spotifyApiFetch(
       `https://api.spotify.com/v1/me/player/shuffle?${shuffleParams.toString()}`,
-      {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}` },
-      }
+      { method: 'PUT' },
+      sessionId
     ).catch(() => null);
-    shuffleApplied = Boolean(retryResp && (retryResp.ok || retryResp.status === 204));
+    shuffleApplied = Boolean(retryRes && (retryRes.resp.ok || retryRes.resp.status === 204));
   }
 
-  return { deviceName: matchedDeviceName, shuffleApplied };
+  return { deviceName: device.deviceName, deviceId: device.deviceId, shuffleApplied };
 }
 
 export function normalizeSpotifyUri(input: string): { ok: true; uri: string } | { ok: false; error: string } {
