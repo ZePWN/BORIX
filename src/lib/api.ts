@@ -233,16 +233,16 @@ export const borixApi = {
   },
 
   // Spotify OAuth & Soloist Playlist Playback
-  getSpotifyOAuthUrl(): Promise<{ url: string }> {
-    return requestJson('/api/spotify/oauth/url');
+  getSpotifyOAuthUrl(token?: string | null): Promise<{ url: string }> {
+    return requestJson('/api/spotify/oauth/url', {}, token);
   },
 
-  getSpotifyOAuthStatus(): Promise<SpotifyOAuthStatus> {
-    return requestJson('/api/spotify/oauth/status');
+  getSpotifyOAuthStatus(token?: string | null): Promise<SpotifyOAuthStatus> {
+    return requestJson('/api/spotify/oauth/status', {}, token);
   },
 
-  logoutSpotifyOAuth(): Promise<{ ok: boolean; spotifyOAuth: SpotifyOAuthStatus }> {
-    return requestJson('/api/spotify/oauth/logout', { method: 'POST' });
+  logoutSpotifyOAuth(token?: string | null): Promise<{ ok: boolean; spotifyOAuth: SpotifyOAuthStatus }> {
+    return requestJson('/api/spotify/oauth/logout', { method: 'POST' }, token);
   },
 
   getUserSpotifyPlaylists(token?: string | null): Promise<{ playlists: SpotifyWebPlaylist[] }> {

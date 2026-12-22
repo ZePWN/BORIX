@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { KeyRound, Lock, Moon, Sun, X } from 'lucide-react';
+import { KeyRound, Moon, Sun, X } from 'lucide-react';
 import type {
   AdminAuthStatus,
   AudioSettings,
@@ -123,24 +123,17 @@ export default function App() {
   // Bump counter to re-bootstrap after device authorization or revocation
   const [bootstrapRev, setBootstrapRev] = useState(0);
 
-  // Determine whether this browser is an unrecognized device restricted to Read-Only Now Playing
+  // Determine whether this browser is an unrecognized device restricted to 2FA enrollment
   const isReadOnlyDevice =
     !loading && auth.requireDeviceAuth && !auth.deviceTrusted && auth.role !== 'admin';
 
-  // Determine whether Back-Office is visible in navigation & shortcuts:
-  // Hidden for any User PIN session, and hidden for unauthenticated visitors once User PINs exist.
-  const canAccessBackOffice =
-    !isReadOnlyDevice &&
-    (auth.role === 'admin' ||
-      auth.needsSetup ||
-      (!auth.hasUserPins && !auth.requirePinForListeners && auth.role !== 'user'));
+  // Signed-out viewers are ALWAYS restricted to Live Read-Only Now Playing once an Admin PIN exists
+  const isReadOnlyViewer =
+    !loading && (isReadOnlyDevice || (!auth.needsSetup && !auth.authenticated));
 
-  const isLockedBehindPinGate =
-    !loading &&
-    !isReadOnlyDevice &&
-    auth.requirePinForListeners &&
-    !auth.authenticated &&
-    !auth.needsSetup;
+  // Back-Office is strictly limited to signed-in Admins (or first-run setup before any Admin PIN exists)
+  const canAccessBackOffice =
+    !isReadOnlyViewer && (auth.role === 'admin' || auth.needsSetup);
 
   // Ensure activeTab automatically returns to Tuner whenever Back-Office is hidden
   useEffect(() => {
@@ -185,38 +178,32 @@ export default function App() {
         if (data.soloist) setSoloist(data.soloist);
         if (data.spotifyOAuth) setSpotifyOAuth(data.spotifyOAuth);
 
-        const isDeviceReadOnly =
-          data.auth.requireDeviceAuth && !data.auth.deviceTrusted && data.auth.role !== 'admin';
-        const canSubscribe =
-          isDeviceReadOnly || !data.auth.requirePinForListeners || data.auth.authenticated;
-
-        if (canSubscribe) {
-          unsubscribeEvents = subscribeBorixEvents(sessionToken, {
-            onState: (nextState) => {
-              if (mounted) setPlaybackState(nextState);
-            },
-            onStations: (nextStations) => {
-              if (mounted) setStations(nextStations);
-            },
-            onSpotifyPlaylists: (nextPlaylists) => {
-              if (mounted) setSpotifyPlaylists(nextPlaylists);
-            },
-            onSettings: (nextSettings) => {
-              if (mounted) setSettings(nextSettings);
-            },
-            onSoloist: (nextSoloist) => {
-              if (mounted) setSoloist(nextSoloist);
-            },
-            onDeviceRevoked: (payload) => {
-              if (!mounted) return;
-              if (data.auth.deviceId && payload.deviceId === data.auth.deviceId) {
-                setSessionToken(null);
-                setBootstrapRev((n) => n + 1);
-                notify('This device authorization was revoked in Back-Office.');
-              }
-            },
-          });
-        }
+        // Always subscribe to live SSE (backend automatically sanitizes events for signed-out viewers)
+        unsubscribeEvents = subscribeBorixEvents(sessionToken, {
+          onState: (nextState) => {
+            if (mounted) setPlaybackState(nextState);
+          },
+          onStations: (nextStations) => {
+            if (mounted) setStations(nextStations);
+          },
+          onSpotifyPlaylists: (nextPlaylists) => {
+            if (mounted) setSpotifyPlaylists(nextPlaylists);
+          },
+          onSettings: (nextSettings) => {
+            if (mounted) setSettings(nextSettings);
+          },
+          onSoloist: (nextSoloist) => {
+            if (mounted) setSoloist(nextSoloist);
+          },
+          onDeviceRevoked: (payload) => {
+            if (!mounted) return;
+            if (data.auth.deviceId && payload.deviceId === data.auth.deviceId) {
+              setSessionToken(null);
+              setBootstrapRev((n) => n + 1);
+              notify('This device authorization was revoked in Back-Office.');
+            }
+          },
+        });
       })
       .catch(() => {
         // Keep defaults if offline
@@ -241,7 +228,7 @@ export default function App() {
       : Math.max(0, Math.min(1, playbackState.volume / 100));
     audioEl.volume = effectiveVolume;
 
-    if (playbackState.driverMode !== 'browser' || isLockedBehindPinGate || isReadOnlyDevice) {
+    if (playbackState.driverMode !== 'browser' || isReadOnlyViewer) {
       if (!audioEl.paused) {
         audioEl.pause();
         audioEl.removeAttribute('src');
@@ -278,8 +265,7 @@ export default function App() {
       setBrowserAudioNeedsGesture(false);
     }
   }, [
-    isLockedBehindPinGate,
-    isReadOnlyDevice,
+    isReadOnlyViewer,
     playbackState.driverMode,
     playbackState.source,
     playbackState.status,
@@ -419,12 +405,12 @@ export default function App() {
     }
   };
 
-  // Media Session API + Optional Lock Screen Remote silent bridge
+  // Media Session API + Optional Lock Screen Remote silent bridge (disabled for signed-out viewers)
   const { lockScreenEnabled, lockScreenSupported, toggleLockScreenRemote } = useMediaSessionRemote({
     state: playbackState,
     stations,
     settings,
-    canControl: !isReadOnlyDevice && !isLockedBehindPinGate,
+    canControl: !isReadOnlyViewer,
     onControl: (action) => void handleControl(action),
     onSelectStation: (stationId) => void handleSelectStation(stationId),
   });
@@ -449,8 +435,8 @@ export default function App() {
         { id: 'spotify' as ActiveTab, label: 'Spotify Connect' },
       ] as const);
 
-  // Read-Only Now Playing mode for unrecognized devices when 2FA device auth is enforced
-  if (isReadOnlyDevice) {
+  // Live Read-Only Now Playing mode for all signed-out viewers (both unrecognized devices and PIN-pending browsers)
+  if (isReadOnlyViewer) {
     return (
       <div className="min-h-screen flex flex-col bg-[#F6F4EF] text-[#1C1917] dark:bg-[#141210] dark:text-[#F5F1EA] transition-colors duration-200">
         <audio ref={audioRef} preload="none" className="hidden" />
@@ -484,9 +470,21 @@ export default function App() {
 
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
           <ReadOnlyNowPlaying
+            mode={isReadOnlyDevice ? 'authorize_device' : 'sign_in'}
             state={playbackState}
             stations={stations}
             settings={settings}
+            deviceLabel={auth.deviceTrusted ? auth.deviceLabel : null}
+            onSignedIn={({ token, auth: nextAuth }) => {
+              setSessionToken(token);
+              setAuth(nextAuth);
+              if (nextAuth.role === 'user') {
+                setActiveTab('tuner');
+                notify(`Signed in as ${nextAuth.userLabel || 'Listener'}.`);
+              } else {
+                notify('Signed in with Admin access.');
+              }
+            }}
             onDeviceAuthorized={({ auth: nextAuth, token, label }) => {
               if (token) setSessionToken(token);
               setAuth(nextAuth);
@@ -503,7 +501,7 @@ export default function App() {
                 BORIX
               </span>
               <span aria-hidden="true">·</span>
-              <span>Read-Only Now Playing</span>
+              <span>Live Now Playing (Read-Only)</span>
             </div>
             <PWAInstallButton />
           </div>
@@ -520,93 +518,6 @@ export default function App() {
             {toast}
           </div>
         )}
-      </div>
-    );
-  }
-
-  // Full-screen PIN Lock Gate when Require PIN is enabled & visitor is unauthenticated
-  if (isLockedBehindPinGate) {
-    return (
-      <div className="min-h-screen flex flex-col bg-[#F6F4EF] text-[#1C1917] dark:bg-[#141210] dark:text-[#F5F1EA] transition-colors duration-200">
-        <audio ref={audioRef} preload="none" className="hidden" />
-
-        <header className="border-b border-[#E3DDD2] dark:border-[#2A2520] bg-[#F6F4EF]/95 dark:bg-[#141210]/95">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-            <span className="font-display text-xl sm:text-2xl font-extrabold tracking-[0.16em] uppercase text-[#1C1917] dark:text-[#F5F1EA] whitespace-nowrap shrink-0">
-              BORIX
-            </span>
-            <div aria-hidden="true" />
-            <button
-              type="button"
-              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {theme === 'dark' ? (
-                <>
-                  <Sun className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="hidden sm:inline">Light Mode</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="w-3.5 h-3.5 text-amber-700" />
-                  <span className="hidden sm:inline">Dark Mode</span>
-                </>
-              )}
-            </button>
-          </div>
-        </header>
-
-        <main className="flex-1 flex items-center justify-center px-4 py-12">
-          <section className="w-full max-w-md rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 sm:p-8 space-y-6">
-            <div className="space-y-2">
-              <div className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] flex items-center justify-center text-amber-700 dark:text-amber-400">
-                <Lock className="w-5 h-5" />
-              </div>
-              <h1 className="font-display text-2xl font-bold text-[#1C1917] dark:text-[#F5F1EA] pt-2">
-                Enter PIN for{' '}
-                <span className="font-extrabold tracking-[0.12em] uppercase">BORIX</span>
-              </h1>
-              <p className="text-sm text-[#5E564C] dark:text-[#A99F91] leading-relaxed">
-                Enter your personal PIN to listen to radio stations and control playback.
-              </p>
-            </div>
-
-            <form onSubmit={handlePinSignIn} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="borix-gate-pin"
-                  className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1.5"
-                >
-                  PIN
-                </label>
-                <input
-                  id="borix-gate-pin"
-                  type="password"
-                  inputMode="numeric"
-                  autoFocus
-                  maxLength={8}
-                  value={gatePin}
-                  onChange={(e) => setGatePin(e.target.value.replace(/[^0-9]/g, ''))}
-                  placeholder="••••"
-                  className="w-full h-12 px-4 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] font-mono text-xl tracking-[0.4em] text-[#1C1917] dark:text-[#F5F1EA] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
-                />
-              </div>
-
-              {gateError && (
-                <p className="text-xs font-medium text-red-700 dark:text-red-400">{gateError}</p>
-              )}
-
-              <button
-                type="submit"
-                disabled={gateBusy}
-                className="w-full h-11 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] font-semibold text-sm transition-colors disabled:opacity-50 cursor-pointer"
-              >
-                {gateBusy ? 'Checking PIN...' : 'Unlock BORIX'}
-              </button>
-            </form>
-          </section>
-        </main>
       </div>
     );
   }

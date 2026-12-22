@@ -41,28 +41,30 @@ sudo usermod -aG docker,audio "$USER"
 
 Log out and back in so the new `docker` and `audio` group memberships take effect.
 
-### 2. Enable & Verify the Raspberry Pi 3.5mm Aux Jack
+### 2. Install PipeWire & Enable the Raspberry Pi 3.5mm Aux Jack
 
-On Raspberry Pi 3B+ / 4, make sure the built-in 3.5mm headphone/aux jack is enabled:
+**Spotify Soloist** outputs audio natively through **PipeWire** (or PulseAudio). On **Raspberry Pi OS Lite**, install PipeWire and enable user lingering so the audio server starts automatically on boot even without an active desktop or SSH login:
+
+```bash
+sudo apt update && sudo apt install -y pipewire pipewire-pulse pipewire-alsa wireplumber
+sudo loginctl enable-linger "$USER"
+systemctl --user enable --now pipewire pipewire-pulse wireplumber
+```
+
+On Raspberry Pi 3B+ / 4, make sure the built-in 3.5mm headphone/aux jack is selected as the default output:
 
 ```bash
 sudo raspi-config
 # Navigate to: System Options -> Audio -> Headphones (3.5mm jack)
 ```
 
-Verify the ALSA card name:
+Verify that PipeWire sees your audio output sink:
 
 ```bash
-aplay -l
+wpctl status
 ```
 
-If `aplay -l` shows `card 1: Headphones [bcm2835 Headphones], device 0`, the default **BORIX** aux device string is already configured for you:
-
-```env
-BORIX_AUDIO_DEVICE=plughw:CARD=Headphones,DEV=0
-```
-
-*(For an external USB DAC such as `card 2: DAC [USB Audio DAC]`, set `BORIX_AUDIO_DEVICE=plughw:CARD=DAC,DEV=0` or switch cards live inside **Back-Office → Audio Hardware**.)*
+*(Ensure `./data` is owned by your Pi user if Docker previously created it as root: `mkdir -p data/soloist && sudo chown -R "$USER:$USER" data`. If your Pi user's UID is not `1000`, set `HOST_UID` and `HOST_GID` in `.env`.)*
 
 ### 3. Add Your Spotify Soloist Binary & Credentials
 

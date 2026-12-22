@@ -109,7 +109,7 @@ function getAuthStatus(req: Request, overrideSession?: { role: 'admin' | 'user';
     authenticated: Boolean(session),
     role: session ? session.role : null,
     userLabel: session ? session.userLabel : null,
-    requirePinForListeners: !needsSetup && store.getRequirePinForListeners(),
+    requirePinForListeners: !needsSetup,
     hasUserPins: userPins.length > 0,
     hasAdminAccount: Boolean(adminAccount),
     adminUsername: adminAccount ? adminAccount.username : null,
@@ -137,23 +137,23 @@ function sanitizeReadOnlyState(state: PlaybackState): PlaybackState {
   };
 }
 
-function sanitizeReadOnlyStations(stations: Station[]): Station[] {
-  return stations.map((s) => ({
-    ...s,
-    streamUrl: '',
-    flacStreamUrl: undefined,
-  }));
+function sanitizeActiveStationOnly(stations: Station[], activeStationId: string | null): Station[] {
+  if (!activeStationId) return [];
+  const match = stations.find((s) => s.id === activeStationId);
+  if (!match) return [];
+  return [
+    {
+      ...match,
+      streamUrl: '',
+      flacStreamUrl: undefined,
+    },
+  ];
 }
 
 const requireListenerAuth = createListenerAuthMiddleware({
   isDeviceAuthRequired: () => isDeviceAuthActive(),
   isDeviceTrusted: (req) => Boolean(resolveTrustedDevice(req)),
-  isPinRequired: () => {
-    const envPin = getEnvAdminPin();
-    const storedHash = store.getAdminPinHash();
-    if (!envPin && !storedHash) return false;
-    return store.getRequirePinForListeners();
-  },
+  isPinRequired: () => Boolean(getEnvAdminPin() || store.getAdminPinHash()),
 });
 
 function sanitizeText(value: unknown, maxLen: number): string {
@@ -217,28 +217,22 @@ async function startServer(): Promise<void> {
     const soloist = soloistClient.getStatus();
 
     const isReadOnlyDevice = auth.requireDeviceAuth && !auth.deviceTrusted && auth.role !== 'admin';
-    if (isReadOnlyDevice) {
+    const isReadOnlyViewer = isReadOnlyDevice || (!auth.needsSetup && !auth.authenticated);
+
+    if (isReadOnlyViewer) {
+      const currentState = audioController.getState();
+      const rawSettings = store.getSettings();
       res.json({
-        state: sanitizeReadOnlyState(audioController.getState()),
-        stations: sanitizeReadOnlyStations(store.getStations()),
+        state: sanitizeReadOnlyState(currentState),
+        stations: sanitizeActiveStationOnly(store.getStations(), currentState.stationId),
         spotifyPlaylists: [],
-        settings: store.getSettings(),
+        settings: {
+          ...rawSettings,
+          customAlsaDevice: '',
+        },
         auth,
         soloist: { ...soloist, wsUrl: 'local' },
         spotifyOAuth: { configured: spotifyOAuth.configured, connected: false },
-      });
-      return;
-    }
-
-    if (auth.requirePinForListeners && !auth.authenticated) {
-      res.json({
-        state: sanitizeReadOnlyState(audioController.getState()),
-        stations: [],
-        spotifyPlaylists: [],
-        settings: store.getSettings(),
-        auth,
-        soloist,
-        spotifyOAuth,
       });
       return;
     }
@@ -264,16 +258,12 @@ async function startServer(): Promise<void> {
 
   // ---------------------------------------------------------------------------
   // Real-time Server-Sent Events (SSE) for multi-client sync
-  // Supports live read-only Now Playing for unrecognized devices
+  // Streams live sanitized Now Playing state to signed-out viewers
   // ---------------------------------------------------------------------------
   app.get('/api/events', (req: Request, res: Response) => {
     const auth = getAuthStatus(req);
     const isReadOnlyDevice = auth.requireDeviceAuth && !auth.deviceTrusted && auth.role !== 'admin';
-
-    if (!isReadOnlyDevice && auth.requirePinForListeners && !auth.authenticated) {
-      res.status(401).json({ error: 'PIN authentication required to access BORIX.' });
-      return;
-    }
+    const isReadOnlyViewer = isReadOnlyDevice || (!auth.needsSetup && !auth.authenticated);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -285,9 +275,10 @@ async function startServer(): Promise<void> {
       res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    if (isReadOnlyDevice) {
-      sendEvent('state', sanitizeReadOnlyState(audioController.getState()));
-      sendEvent('stations', sanitizeReadOnlyStations(store.getStations()));
+    if (isReadOnlyViewer) {
+      const currentState = audioController.getState();
+      sendEvent('state', sanitizeReadOnlyState(currentState));
+      sendEvent('stations', sanitizeActiveStationOnly(store.getStations(), currentState.stationId));
     } else {
       sendEvent('state', audioController.getState());
       sendEvent('stations', store.getStations());
@@ -301,11 +292,14 @@ async function startServer(): Promise<void> {
         sendEvent('deviceRevoked', payload);
         return;
       }
-      if (isReadOnlyDevice) {
+      if (isReadOnlyViewer) {
         if (eventName === 'state') {
-          sendEvent('state', sanitizeReadOnlyState(payload as PlaybackState));
+          const nextState = payload as PlaybackState;
+          sendEvent('state', sanitizeReadOnlyState(nextState));
+          sendEvent('stations', sanitizeActiveStationOnly(store.getStations(), nextState.stationId));
         } else if (eventName === 'stations') {
-          sendEvent('stations', sanitizeReadOnlyStations(payload as Station[]));
+          const activeId = audioController.getState().stationId;
+          sendEvent('stations', sanitizeActiveStationOnly(payload as Station[], activeId));
         }
         return;
       }
@@ -401,7 +395,7 @@ async function startServer(): Promise<void> {
   // ---------------------------------------------------------------------------
   // Spotify OAuth 2.0 (Popup Flow for Browsing & Playing User Playlists)
   // ---------------------------------------------------------------------------
-  app.get('/api/spotify/oauth/url', (_req: Request, res: Response) => {
+  app.get('/api/spotify/oauth/url', requireListenerAuth, (_req: Request, res: Response) => {
     const clientId = process.env['SPOTIFY_CLIENT_ID']?.trim();
     if (!clientId || !isSpotifyOAuthConfigured()) {
       res.status(500).json({
@@ -493,12 +487,12 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/spotify/oauth/status', (req: Request, res: Response) => {
+  app.get('/api/spotify/oauth/status', requireListenerAuth, (req: Request, res: Response) => {
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
     res.json(getSpotifyOAuthStatus(sid));
   });
 
-  app.post('/api/spotify/oauth/logout', (req: Request, res: Response) => {
+  app.post('/api/spotify/oauth/logout', requireListenerAuth, (req: Request, res: Response) => {
     if (!isTrustedRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin.' });
       return;
@@ -1292,11 +1286,7 @@ async function startServer(): Promise<void> {
   });
 
   app.put('/api/auth/policy', requireAdminAuth, (req: Request, res: Response) => {
-    const nextPin =
-      typeof req.body?.requirePinForListeners === 'boolean'
-        ? store.setRequirePinForListeners(req.body.requirePinForListeners)
-        : store.getRequirePinForListeners();
-
+    // Signed-out viewers are always read-only once an Admin PIN exists
     let nextDeviceAuth = isDeviceAuthActive();
     if (typeof req.body?.requireDeviceAuth === 'boolean') {
       const account = store.getAdminAccount();
@@ -1310,7 +1300,7 @@ async function startServer(): Promise<void> {
     }
 
     res.json({
-      requirePinForListeners: nextPin,
+      requirePinForListeners: true,
       requireDeviceAuth: nextDeviceAuth,
     });
   });

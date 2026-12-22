@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: borix
     restart: unless-stopped
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     network_mode: host
     devices:
       - /dev/snd:/dev/snd
@@ -19,12 +20,15 @@ services:
       BORIX_INTERNAL_TOKEN: ${BORIX_INTERNAL_TOKEN:-change-me-local-spotify-bridge-token}
       BORIX_DEVICE_NAME: ${BORIX_DEVICE_NAME:-BORIX}
       BORIX_AUDIO_DEVICE: ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
+      XDG_RUNTIME_DIR: /run/user/${HOST_UID:-1000}
+      PULSE_SERVER: unix:/run/user/${HOST_UID:-1000}/pulse/native
       APP_URL: ${APP_URL:-http://localhost:3000}
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
       SOLOIST_WS_URL: ${SOLOIST_WS_URL:-ws://127.0.0.1:8080}
     volumes:
       - ./data:/app/data
+      - /run/user/${HOST_UID:-1000}:/run/user/${HOST_UID:-1000}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
@@ -39,6 +43,7 @@ services:
       dockerfile: Dockerfile.soloist
     container_name: borix-soloist
     restart: unless-stopped
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     depends_on:
       - borix
     # Host networking is required for Spotify Connect LAN discovery and loopback WS bridge (127.0.0.1:8080)
@@ -52,9 +57,12 @@ services:
       BORIX_AUDIO_DEVICE: ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
       SPOTIFY_SOLOIST_API_KEY: ${SPOTIFY_SOLOIST_API_KEY:-}
       SOLOIST_WS_BIND: 127.0.0.1:8080
+      XDG_RUNTIME_DIR: /run/user/${HOST_UID:-1000}
+      PULSE_SERVER: unix:/run/user/${HOST_UID:-1000}/pulse/native
     volumes:
       - ./soloist/soloist:/usr/local/bin/soloist:ro
       - ./data/soloist:/data
+      - /run/user/${HOST_UID:-1000}:/run/user/${HOST_UID:-1000}
 
   borix-caddy:
     # Optional HTTPS reverse proxy with automatic Cloudflare DNS-01 TLS certificates

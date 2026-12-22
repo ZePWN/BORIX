@@ -6,24 +6,13 @@ DEVICE_NAME="${BORIX_DEVICE_NAME:-BORIX}"
 WS_BIND="${SOLOIST_WS_BIND:-127.0.0.1:8080}"
 AUDIO_DEVICE="${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
 
-# Validate AUDIO_DEVICE against safe ALSA characters before writing asound.conf
+# Validate AUDIO_DEVICE against safe ALSA characters
 case "$AUDIO_DEVICE" in
   *[!A-Za-z0-9_,:=.-]*)
     echo "[BORIX Soloist] Invalid BORIX_AUDIO_DEVICE value; falling back to default."
     AUDIO_DEVICE="default"
     ;;
 esac
-
-# Route default ALSA output to the configured Raspberry Pi 3.5mm aux jack or USB DAC
-if [ -n "$AUDIO_DEVICE" ] && [ "$AUDIO_DEVICE" != "default" ]; then
-  ALSA_CARD="$(printf '%s' "$AUDIO_DEVICE" | sed -n 's/.*CARD=\([A-Za-z0-9_.-]*\).*/\1/p')"
-  {
-    printf 'pcm.!default {\n  type plug\n  slave.pcm "%s"\n}\n' "$AUDIO_DEVICE"
-    if [ -n "$ALSA_CARD" ]; then
-      printf 'ctl.!default {\n  type hw\n  card %s\n}\n' "$ALSA_CARD"
-    fi
-  } > /etc/asound.conf
-fi
 
 if [ ! -x "$SOLOIST_BIN" ]; then
   echo "[BORIX Soloist] Binary not found or not executable at ${SOLOIST_BIN}."
@@ -39,7 +28,68 @@ if [ -z "${SPOTIFY_SOLOIST_API_KEY:-}" ]; then
   exit 1
 fi
 
-echo "[BORIX Soloist] Starting Spotify Soloist as '${DEVICE_NAME}' on ws://${WS_BIND} (audio: ${AUDIO_DEVICE})"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+HOST_PW_SOCK="${RUNTIME_DIR}/pipewire-0"
+HOST_PA_SOCK="${RUNTIME_DIR}/pulse/native"
+
+if [ -S "$HOST_PW_SOCK" ] || [ -S "$HOST_PA_SOCK" ]; then
+  export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+  if [ -S "$HOST_PA_SOCK" ]; then
+    export PULSE_SERVER="unix:${HOST_PA_SOCK}"
+  fi
+  echo "[BORIX Soloist] Using host PipeWire/PulseAudio runtime at ${RUNTIME_DIR}"
+  if [ -S "$HOST_PA_SOCK" ]; then
+    pactl set-sink-mute @DEFAULT_SINK@ 0 2>/dev/null || true
+    echo "[BORIX Soloist] Host audio sinks:"
+    pactl list short sinks 2>&1 || true
+  fi
+else
+  # Fallback for headless ALSA-only Pis without host PipeWire/PulseAudio installed
+  echo "[BORIX Soloist] No host PipeWire/PulseAudio socket found at ${RUNTIME_DIR}."
+  echo "[BORIX Soloist] Starting container-local PulseAudio bridge -> ALSA (${AUDIO_DEVICE})..."
+
+  export HOME="/tmp"
+  export XDG_RUNTIME_DIR="/tmp/pulse-runtime"
+  export PULSE_RUNTIME_PATH="/tmp/pulse-runtime"
+  export PULSE_STATE_PATH="/tmp/pulse-state"
+  export PULSE_CONFIG_PATH="/tmp/pulse-config"
+  mkdir -p "$XDG_RUNTIME_DIR" "$PULSE_STATE_PATH" "$PULSE_CONFIG_PATH"
+  chmod 700 "$XDG_RUNTIME_DIR"
+
+  PULSE_SOCK="/tmp/borix-pulse.sock"
+  rm -f "$PULSE_SOCK"
+
+  cat > /tmp/borix-pulse.pa <<EOF
+.nofail
+load-module module-native-protocol-unix socket=${PULSE_SOCK} auth-anonymous=1
+load-module module-alsa-sink device=${AUDIO_DEVICE} sink_name=borix_out tsched=0
+load-module module-suspend-on-idle timeout=1
+set-default-sink borix_out
+EOF
+
+  pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit --log-target=stderr -n -F /tmp/borix-pulse.pa || true
+  export PULSE_SERVER="unix:${PULSE_SOCK}"
+
+  WAIT_COUNT=0
+  while [ ! -S "$PULSE_SOCK" ] && [ "$WAIT_COUNT" -lt 30 ]; do
+    sleep 0.1
+    WAIT_COUNT=$((WAIT_COUNT + 1))
+  done
+
+  if [ -S "$PULSE_SOCK" ]; then
+    SINKS="$(pactl list short sinks 2>/dev/null || true)"
+    if [ -z "$SINKS" ]; then
+      pactl load-module module-alsa-sink device=default sink_name=borix_out tsched=0 2>/dev/null || \
+        pactl load-module module-detect 2>/dev/null || true
+    fi
+    pactl set-sink-mute @DEFAULT_SINK@ 0 2>/dev/null || true
+    pactl set-sink-volume @DEFAULT_SINK@ 100% 2>/dev/null || true
+    echo "[BORIX Soloist] Fallback PulseAudio sinks:"
+    pactl list short sinks 2>&1 || true
+  fi
+fi
+
+echo "[BORIX Soloist] Starting Spotify Soloist as '${DEVICE_NAME}' on ws://${WS_BIND} (uid: $(id -u), pulse: ${PULSE_SERVER:-pipewire})"
 exec "$SOLOIST_BIN" \
   --device-name "$DEVICE_NAME" \
   --api-key "$SPOTIFY_SOLOIST_API_KEY" \

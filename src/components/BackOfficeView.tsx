@@ -119,7 +119,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
   // User PINs (hide Back-Office)
   const [userPins, setUserPins] = useState<UserPinRecord[]>([]);
-  const [requirePinForListeners, setRequirePinForListeners] = useState(auth.requirePinForListeners);
   const [newUserLabel, setNewUserLabel] = useState('');
   const [newUserPin, setNewUserPin] = useState('');
   const [userPinError, setUserPinError] = useState<string | null>(null);
@@ -135,10 +134,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   useEffect(() => {
     setDraftSettings(settings);
   }, [settings]);
-
-  useEffect(() => {
-    setRequirePinForListeners(auth.requirePinForListeners);
-  }, [auth.requirePinForListeners]);
 
   const loadDevices = async (token: string) => {
     setScanningDevices(true);
@@ -158,7 +153,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     try {
       const res = await borixApi.listUserPins(token);
       setUserPins(res.users);
-      setRequirePinForListeners(res.requirePinForListeners);
     } catch {
       // Ignore transient fetch error
     }
@@ -431,9 +425,8 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     try {
       const res = await borixApi.createUserPin(newUserLabel.trim(), newUserPin.trim(), adminToken);
       setUserPins(res.users);
-      setRequirePinForListeners(res.requirePinForListeners);
       onAuthPolicyChanged({
-        requirePinForListeners: res.requirePinForListeners,
+        requirePinForListeners: true,
         hasUserPins: res.users.length > 0,
       });
       setNewUserLabel('');
@@ -452,9 +445,8 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     try {
       const res = await borixApi.deleteUserPin(user.id, adminToken);
       setUserPins(res.users);
-      setRequirePinForListeners(res.requirePinForListeners);
       onAuthPolicyChanged({
-        requirePinForListeners: res.requirePinForListeners,
+        requirePinForListeners: true,
         hasUserPins: res.users.length > 0,
       });
       onNotify(`Revoked User PIN for ${user.label}.`);
@@ -462,26 +454,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       setUserPinError(err instanceof Error ? err.message : 'Could not revoke User PIN.');
     } finally {
       setUserPinBusy(false);
-    }
-  };
-
-  const handleToggleRequirePin = async (nextRequired: boolean) => {
-    if (!adminToken) return;
-    setUserPinError(null);
-    try {
-      const res = await borixApi.updateAccessPolicy(
-        { requirePinForListeners: nextRequired },
-        adminToken
-      );
-      setRequirePinForListeners(res.requirePinForListeners);
-      onAuthPolicyChanged({ requirePinForListeners: res.requirePinForListeners });
-      onNotify(
-        res.requirePinForListeners
-          ? 'BORIX now asks for a PIN on launch.'
-          : 'Open LAN listening enabled; Back-Office stays hidden until Admin PIN is entered.'
-      );
-    } catch (err) {
-      setUserPinError(err instanceof Error ? err.message : 'Could not update access policy.');
     }
   };
 
@@ -1370,23 +1342,18 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               </div>
             </div>
 
-            {/* Listener PIN Gate Policy Toggle */}
-            <label className="flex items-start gap-3 p-4 rounded-lg border border-[#E6DFD3] dark:border-[#2C2722] bg-[#F7F4EE]/60 dark:bg-[#141210] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={requirePinForListeners}
-                onChange={(e) => void handleToggleRequirePin(e.target.checked)}
-                className="w-4 h-4 mt-0.5 accent-amber-600"
-              />
+            {/* Always-Enforced Read-Only Viewer Policy Notice */}
+            <div className="flex items-start gap-3 p-4 rounded-lg border border-[#E6DFD3] dark:border-[#2C2722] bg-[#F7F4EE]/60 dark:bg-[#141210]">
+              <Lock className="w-4 h-4 mt-0.5 text-amber-700 dark:text-amber-400 shrink-0" />
               <div>
-                <span className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1EA]">
-                  Require a PIN to open BORIX
-                </span>
+                <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1EA]">
+                  Signed-out viewers are always read-only
+                </p>
                 <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5 leading-relaxed">
-                  Shows a clean PIN screen on launch. User PINs enter listener mode with Back-Office hidden; your Admin PIN unlocks Back-Office too.
+                  Visitors who have not signed in can only view Live Now Playing (track info, VFD equalizer, and current volume level). Playback and volume controls unlock after signing in with a User PIN or your Admin PIN.
                 </p>
               </div>
-            </label>
+            </div>
 
             {/* Create User PIN Form */}
             <form onSubmit={handleCreateUserPin} className="space-y-4">

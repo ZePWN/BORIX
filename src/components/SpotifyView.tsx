@@ -95,7 +95,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
   const refreshOAuthStatus = useCallback(async () => {
     try {
-      const next = await borixApi.getSpotifyOAuthStatus();
+      const next = await borixApi.getSpotifyOAuthStatus(sessionToken);
       onSpotifyOAuthChanged(next);
       if (next.connected) {
         void loadUserPlaylists();
@@ -105,7 +105,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
     } catch {
       // Ignore transient status errors
     }
-  }, [loadUserPlaylists, onSpotifyOAuthChanged]);
+  }, [loadUserPlaylists, onSpotifyOAuthChanged, sessionToken]);
 
   useEffect(() => {
     if (spotifyOAuth.connected) {
@@ -147,7 +147,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
     setOauthError(null);
     setConnecting(true);
     try {
-      const { url } = await borixApi.getSpotifyOAuthUrl();
+      const { url } = await borixApi.getSpotifyOAuthUrl(sessionToken);
       const popup = window.open(url, 'borix_spotify_oauth', 'width=600,height=720');
       if (!popup) {
         setConnecting(false);
@@ -172,7 +172,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
   const handleDisconnectSpotify = async () => {
     try {
-      const res = await borixApi.logoutSpotifyOAuth();
+      const res = await borixApi.logoutSpotifyOAuth(sessionToken);
       onSpotifyOAuthChanged(res.spotifyOAuth);
       setUserPlaylists([]);
       onNotify('Disconnected Spotify account.');

@@ -19,6 +19,8 @@ FROM node:22-bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     mpv \
     alsa-utils \
+    libpulse0 \
+    pulseaudio-utils \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 

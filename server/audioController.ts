@@ -32,15 +32,38 @@ interface ParsedAlsaCard {
   deviceName: string;
 }
 
+function hasHostSoundServer(): boolean {
+  const runtimeDir = process.env['XDG_RUNTIME_DIR']?.trim();
+  if (runtimeDir) {
+    if (
+      fs.existsSync(`${runtimeDir}/pipewire-0`) ||
+      fs.existsSync(`${runtimeDir}/pulse/native`)
+    ) {
+      return true;
+    }
+  }
+  const pulseServer = process.env['PULSE_SERVER']?.trim();
+  if (pulseServer && pulseServer.startsWith('unix:')) {
+    const sockPath = pulseServer.slice('unix:'.length);
+    if (sockPath && fs.existsSync(sockPath)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function detectAudioDriver(): AudioDriverMode {
   if (process.env.BORIX_FORCE_BROWSER_AUDIO === 'true') {
     return 'browser';
   }
-  if (!fs.existsSync('/dev/snd')) {
-    return 'browser';
-  }
   const mpvCheck = spawnSync('which', ['mpv'], { encoding: 'utf8' });
   if (mpvCheck.status !== 0) {
+    return 'browser';
+  }
+  if (hasHostSoundServer()) {
+    return 'alsa';
+  }
+  if (!fs.existsSync('/dev/snd')) {
     return 'browser';
   }
   const aplayCheck = spawnSync('aplay', ['-l'], { encoding: 'utf8' });
@@ -253,6 +276,19 @@ export class AudioController {
     const safeVol = muted ? 0 : Math.max(0, Math.min(100, Math.round(volume)));
     this.sendMpvVolume(safeVol);
     const levelArg = `${safeVol}%`;
+
+    if (hasHostSoundServer()) {
+      spawnSync('pactl', ['set-sink-mute', '@DEFAULT_SINK@', muted ? '1' : '0'], {
+        stdio: 'ignore',
+      });
+      const pactlVol = spawnSync('pactl', ['set-sink-volume', '@DEFAULT_SINK@', levelArg], {
+        stdio: 'ignore',
+      });
+      if (pactlVol.status === 0) {
+        return;
+      }
+    }
+
     const mixers = ['Headphone', 'PCM', 'Master', 'Digital', 'Speaker'];
     for (const control of mixers) {
       const res = spawnSync('amixer', ['sset', control, levelArg], {
@@ -269,7 +305,8 @@ export class AudioController {
     if (this.state.driverMode !== 'alsa') return;
 
     const settings = store.getSettings();
-    const alsaDevice = this.resolveAlsaDevice(settings);
+    const usePipeWire = hasHostSoundServer();
+    const alsaDevice = usePipeWire ? 'pipewire/default' : this.resolveAlsaDevice(settings);
     this.state.activeAlsaDevice = alsaDevice;
 
     const safeVolume = this.state.muted ? 0 : Math.max(0, Math.min(100, Math.round(this.state.volume)));
@@ -283,7 +320,9 @@ export class AudioController {
       '--demuxer-max-bytes=4MiB',
     ];
 
-    if (isValidAlsaDevice(alsaDevice) && alsaDevice !== 'default') {
+    if (usePipeWire) {
+      args.push('--ao=pipewire,pulse,alsa');
+    } else if (isValidAlsaDevice(alsaDevice) && alsaDevice !== 'default') {
       args.push(`--audio-device=alsa/${alsaDevice}`);
     } else {
       args.push('--ao=alsa');
