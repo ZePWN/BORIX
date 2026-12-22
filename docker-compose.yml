@@ -27,7 +27,7 @@ services:
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
       SOLOIST_WS_URL: ${SOLOIST_WS_URL:-ws://127.0.0.1:8080}
     volumes:
-      - ./data:/app/data
+      - ../.borix-data:/app/data
       - /run/user/${HOST_UID:-1000}:/run/user/${HOST_UID:-1000}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
@@ -61,17 +61,16 @@ services:
       PULSE_SERVER: unix:/run/user/${HOST_UID:-1000}/pulse/native
     volumes:
       - ./soloist/soloist:/usr/local/bin/soloist:ro
-      - ./data/soloist:/data
+      - ../.borix-data/soloist:/data
       - /run/user/${HOST_UID:-1000}:/run/user/${HOST_UID:-1000}
 
   borix-caddy:
     # Optional HTTPS reverse proxy with automatic Cloudflare DNS-01 TLS certificates
-    # Start with: docker compose --profile https up -d --build
+    # Pre-built multi-arch image (linux/arm/v7, linux/arm64, linux/amd64) — zero local Go compilation
+    # Start with: docker compose --profile https up -d
     profiles:
       - https
-    build:
-      context: .
-      dockerfile: Dockerfile.caddy
+    image: ghcr.io/caddybuilds/caddy-cloudflare:alpine
     container_name: borix-caddy
     restart: unless-stopped
     depends_on:

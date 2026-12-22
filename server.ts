@@ -6,7 +6,6 @@ import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import express, { type Request, type Response } from 'express';
 import QRCode from 'qrcode';
-import { createServer as createViteServer } from 'vite';
 import type {
   AdminAuthStatus,
   AudioSettings,
@@ -1831,6 +1830,7 @@ async function startServer(): Promise<void> {
   // Frontend Mounting (Vite middleware in dev, static dist in production)
   // ---------------------------------------------------------------------------
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       plugins: [

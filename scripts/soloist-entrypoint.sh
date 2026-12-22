@@ -43,8 +43,8 @@ if [ -S "$HOST_PW_SOCK" ] || [ -S "$HOST_PA_SOCK" ]; then
     echo "[BORIX Soloist] Host audio sinks:"
     pactl list short sinks 2>&1 || true
   fi
-else
-  # Fallback for headless ALSA-only Pis without host PipeWire/PulseAudio installed
+elif command -v pulseaudio >/dev/null 2>&1; then
+  # Optional fallback for headless ALSA-only Pis when pulseaudio is installed in the image
   echo "[BORIX Soloist] No host PipeWire/PulseAudio socket found at ${RUNTIME_DIR}."
   echo "[BORIX Soloist] Starting container-local PulseAudio bridge -> ALSA (${AUDIO_DEVICE})..."
 
@@ -87,6 +87,11 @@ EOF
     echo "[BORIX Soloist] Fallback PulseAudio sinks:"
     pactl list short sinks 2>&1 || true
   fi
+else
+  echo "[BORIX Soloist] WARNING: No host PipeWire/PulseAudio socket found at ${RUNTIME_DIR}."
+  echo "[BORIX Soloist] Ensure PipeWire is installed and running on the Raspberry Pi:"
+  echo "[BORIX Soloist]   sudo apt install -y pipewire pipewire-pulse pipewire-alsa wireplumber"
+  echo "[BORIX Soloist]   sudo loginctl enable-linger \"\$USER\" && systemctl --user enable --now pipewire pipewire-pulse wireplumber"
 fi
 
 echo "[BORIX Soloist] Starting Spotify Soloist as '${DEVICE_NAME}' on ws://${WS_BIND} (uid: $(id -u), pulse: ${PULSE_SERVER:-pipewire})"

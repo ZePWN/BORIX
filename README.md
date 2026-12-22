@@ -64,7 +64,7 @@ Verify that PipeWire sees your audio output sink:
 wpctl status
 ```
 
-*(Ensure `./data` is owned by your Pi user if Docker previously created it as root: `mkdir -p data/soloist && sudo chown -R "$USER:$USER" data`. If your Pi user's UID is not `1000`, set `HOST_UID` and `HOST_GID` in `.env`.)*
+*(Create the persistent data directories owned by your Pi user before starting Docker so they aren't auto-created as root: `mkdir -p ../.borix-data/soloist && chmod 700 ../.borix-data`. If your Pi user's UID is not `1000`, set `HOST_UID` and `HOST_GID` in `.env`.)*
 
 ### 3. Add Your Spotify Soloist Binary & Credentials
 
@@ -103,9 +103,13 @@ wpctl status
 
 ### 4. Build & Launch BORIX + Spotify Soloist
 
+On lower-RAM Raspberry Pis (Pi 3B+, Zero 2W, 1–2 GB Pi 4), build services sequentially to avoid CPU/RAM spikes:
+
 ```bash
-docker compose up -d --build
+COMPOSE_PARALLEL_LIMIT=1 docker compose up -d --build
 ```
+
+When updating later, only rebuild the service that changed (for example `docker compose up -d --build borix`).
 
 Check container status:
 
@@ -142,10 +146,10 @@ Running **BORIX** over HTTPS enables full PWA installation, secure device-trust 
    ```
 3. Start **BORIX** with the `https` Docker Compose profile:
    ```bash
-   docker compose --profile https up -d --build
+   COMPOSE_PARALLEL_LIMIT=1 docker compose --profile https up -d --build
    ```
 
-> **Raspberry Pi 3B+ Build Tip**: Compiling Caddy with `xcaddy` on a 1 GB Pi 3B+ can take several minutes or run low on RAM. If needed, enable swap temporarily or cross-build the image on a desktop/laptop with `docker buildx build --platform linux/arm/v7 -f Dockerfile.caddy -t borix-caddy:latest .`.
+> **Fast Raspberry Pi HTTPS**: `borix-caddy` uses the pre-built multi-arch `ghcr.io/caddybuilds/caddy-cloudflare:alpine` image (`linux/arm/v7`, `linux/arm64`, `linux/amd64`), so no local Go/`xcaddy` compilation is required on your Pi.
 
 ---
 
