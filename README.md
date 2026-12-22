@@ -53,7 +53,17 @@ Upload `borix-arm64.tar.gz`, `borix-soloist-arm64.tar.gz`, and `install.sh` to y
 curl -fsSL https://github.com/ZePWN/BORIX/releases/latest/download/install.sh | bash
 ```
 
-The interactive installer installs Docker Engine + Compose v2, configures host PipeWire/ALSA audio + user lingering, creates user-owned directories (`~/borix` and `~/.borix-data`), prompts for `APP_URL`, Spotify/Soloist API keys, and optional Cloudflare HTTPS (all skippable), downloads and `docker load`s the matching architecture archives, generates a self-contained `docker-compose.yml` + `Caddyfile`, and starts **BORIX**.
+The interactive installer installs Docker Engine + Compose v2, configures host PipeWire/ALSA audio + user lingering, creates user-owned directories (`~/borix` and `~/.borix-data`), prompts for `APP_URL`, Spotify/Soloist API keys, and optional Cloudflare HTTPS (all skippable), downloads and `docker load`s the matching architecture archives, generates a self-contained `docker-compose.yml`, `Caddyfile`, and `~/borix/update.sh` helper, and starts **BORIX**.
+
+### Updating BORIX later
+
+Run the generated helper script inside your install folder whenever you publish a new GitHub Release:
+
+```bash
+~/borix/update.sh
+```
+
+It preserves your existing `.env` and persistent data, fetches the latest release images, Compose config, Caddyfile, and update script, restarts **BORIX**, checks `/api/health`, and asks before pruning old Docker images. You can also target a specific tag with `~/borix/update.sh --tag v1.2.0` or force a reinstall with `--force`.
 
 ---
 

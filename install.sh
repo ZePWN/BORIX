@@ -11,8 +11,14 @@
 #   chmod +x install.sh && ./install.sh
 #   curl -fsSL https://github.com/ZePWN/BORIX/releases/latest/download/install.sh | bash
 #
+# Updating an existing installation:
+#   ~/borix/update.sh
+#   ~/borix/update.sh --tag v1.2.0
+#
 # Optional flags:
-#   --tag v1.0.0          Install a specific release tag (default: latest)
+#   --update              Update an existing install (keep .env, refresh images & configs)
+#   --force               Re-download and reinstall even if already on the target version
+#   --tag v1.0.0          Install or update to a specific release tag (default: latest)
 #   --dir /path/to/borix  Install directory (default: ~/borix)
 #   --data-dir /path      Persistent data directory (default: ~/.borix-data)
 #   --skip-download       Skip downloading images from GitHub (use already loaded images)
@@ -28,6 +34,8 @@ DEFAULT_RELEASE_TAG="${BORIX_RELEASE_TAG:-latest}"
 DEFAULT_BORIX_IMAGE="${BORIX_IMAGE:-borix:latest}"
 DEFAULT_SOLOIST_IMAGE="${BORIX_SOLOIST_IMAGE:-borix-soloist:latest}"
 SKIP_DOWNLOAD="false"
+UPDATE_MODE="false"
+FORCE_UPDATE="false"
 
 # ------------------------------------------------------------------------------
 # Terminal Colors & Logging Helpers
@@ -61,6 +69,14 @@ CLI_DATA_DIR=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --update)
+      UPDATE_MODE="true"
+      shift
+      ;;
+    --force)
+      FORCE_UPDATE="true"
+      shift
+      ;;
     --tag)
       CLI_TAG="${2:-}"
       shift 2
@@ -78,7 +94,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -286,105 +302,136 @@ ARCH="$(detect_arch)"
 LAN_IP="$(detect_lan_ip)"
 
 printf "\n${C_BOLD}${C_AMBER}====================================================${C_RESET}\n"
-printf "${C_BOLD}  BORIX — Raspberry Pi Release Installer${C_RESET}\n"
+if [ "$UPDATE_MODE" = "true" ]; then
+  printf "${C_BOLD}  BORIX — Raspberry Pi Updater${C_RESET}\n"
+else
+  printf "${C_BOLD}  BORIX — Raspberry Pi Release Installer${C_RESET}\n"
+fi
 printf "${C_DIM}  User: %s (UID %s:%s)  |  Arch: %s  |  IP: %s${C_RESET}\n" "$TARGET_USER" "$HOST_UID" "$HOST_GID" "$ARCH" "$LAN_IP"
 printf "${C_BOLD}${C_AMBER}====================================================${C_RESET}\n"
 
-if ! command -v apt-get >/dev/null 2>&1; then
-  err "This installer expects Raspberry Pi OS / Debian / Ubuntu (apt-get not found)."
-  exit 1
-fi
-
-# ------------------------------------------------------------------------------
-# Step 1: Install Required Host System Packages & Configure PipeWire Audio
-# ------------------------------------------------------------------------------
-section "1/6 Installing host packages and PipeWire audio stack"
-
-info "Updating apt package index and installing required host packages..."
-run_sudo apt-get update -qq
-run_sudo apt-get install -y --no-install-recommends \
-  ca-certificates \
-  curl \
-  gzip \
-  jq \
-  openssl \
-  alsa-utils \
-  pipewire \
-  pipewire-pulse \
-  pipewire-alsa \
-  wireplumber
-
-info "Adding '${TARGET_USER}' to the 'audio' group..."
-run_sudo usermod -aG audio "$TARGET_USER" || true
-
-if command -v loginctl >/dev/null 2>&1; then
-  info "Enabling systemd user lingering for '${TARGET_USER}' (keeps PipeWire alive after logout/reboot)..."
-  run_sudo loginctl enable-linger "$TARGET_USER" || warn "Could not enable linger automatically."
-fi
-
-if command -v systemctl >/dev/null 2>&1; then
-  info "Starting PipeWire & WirePlumber user audio services..."
-  run_as_user env XDG_RUNTIME_DIR="/run/user/${HOST_UID}" \
-    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${HOST_UID}/bus" \
-    systemctl --user enable --now pipewire pipewire-pulse wireplumber >/dev/null 2>&1 || \
-    warn "PipeWire user service could not be started in this shell; it will start automatically after reboot."
-fi
-
-success "Host packages and audio stack configured."
-
-# ------------------------------------------------------------------------------
-# Step 2: Install Docker Engine & Docker Compose v2
-# ------------------------------------------------------------------------------
-section "2/6 Checking Docker Engine and Docker Compose"
-
-if ! command -v docker >/dev/null 2>&1; then
-  info "Docker not found. Installing Docker Engine via official get.docker.com script..."
-  curl -fsSL https://get.docker.com | run_sudo sh
-  success "Docker Engine installed."
+if [ "$UPDATE_MODE" = "true" ]; then
+  if ! command -v docker >/dev/null 2>&1; then
+    err "Docker is not installed yet. Run install.sh without --update for first-time setup."
+    exit 1
+  fi
+  if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    info "Installing missing update tools (curl, jq)..."
+    run_sudo apt-get update -qq
+    run_sudo apt-get install -y --no-install-recommends curl jq ca-certificates
+  fi
 else
-  success "Docker already installed: $(docker --version)"
+  if ! command -v apt-get >/dev/null 2>&1; then
+    err "This installer expects Raspberry Pi OS / Debian / Ubuntu (apt-get not found)."
+    exit 1
+  fi
+
+  # ----------------------------------------------------------------------------
+  # Step 1: Install Required Host System Packages & Configure PipeWire Audio
+  # ----------------------------------------------------------------------------
+  section "1/6 Installing host packages and PipeWire audio stack"
+
+  info "Updating apt package index and installing required host packages..."
+  run_sudo apt-get update -qq
+  run_sudo apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gzip \
+    jq \
+    openssl \
+    alsa-utils \
+    pipewire \
+    pipewire-pulse \
+    pipewire-alsa \
+    wireplumber
+
+  info "Adding '${TARGET_USER}' to the 'audio' group..."
+  run_sudo usermod -aG audio "$TARGET_USER" || true
+
+  if command -v loginctl >/dev/null 2>&1; then
+    info "Enabling systemd user lingering for '${TARGET_USER}' (keeps PipeWire alive after logout/reboot)..."
+    run_sudo loginctl enable-linger "$TARGET_USER" || warn "Could not enable linger automatically."
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    info "Starting PipeWire & WirePlumber user audio services..."
+    run_as_user env XDG_RUNTIME_DIR="/run/user/${HOST_UID}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${HOST_UID}/bus" \
+      systemctl --user enable --now pipewire pipewire-pulse wireplumber >/dev/null 2>&1 || \
+      warn "PipeWire user service could not be started in this shell; it will start automatically after reboot."
+  fi
+
+  success "Host packages and audio stack configured."
+
+  # ----------------------------------------------------------------------------
+  # Step 2: Install Docker Engine & Docker Compose v2
+  # ----------------------------------------------------------------------------
+  section "2/6 Checking Docker Engine and Docker Compose"
+
+  if ! command -v docker >/dev/null 2>&1; then
+    info "Docker not found. Installing Docker Engine via official get.docker.com script..."
+    curl -fsSL https://get.docker.com | run_sudo sh
+    success "Docker Engine installed."
+  else
+    success "Docker already installed: $(docker --version)"
+  fi
+
+  if ! run_docker compose version >/dev/null 2>&1; then
+    info "Installing docker-compose-plugin..."
+    run_sudo apt-get install -y --no-install-recommends docker-compose-plugin
+  fi
+
+  run_sudo systemctl enable --now docker >/dev/null 2>&1 || true
+  run_sudo usermod -aG docker "$TARGET_USER" || true
+
+  success "Docker Compose ready: $(run_docker compose version)"
+
+  # ----------------------------------------------------------------------------
+  # Step 3: Create Self-Contained Install & Persistent Data Folders
+  # ----------------------------------------------------------------------------
+  section "3/6 Preparing BORIX directories"
+
+  if [ -z "$CLI_DIR" ] && [ "$HAS_TTY" = "true" ]; then
+    INSTALL_DIR="$(prompt_text "Install directory" "$INSTALL_DIR" "Self-contained folder for docker-compose.yml, .env, Caddyfile, and soloist/")"
+  fi
+
+  if [ -z "$CLI_DATA_DIR" ] && [ "$HAS_TTY" = "true" ]; then
+    DATA_DIR="$(prompt_text "Persistent data directory" "$DATA_DIR" "Stores BORIX config, stations, encrypted Spotify OAuth, 2FA, and Soloist cache.")"
+  fi
 fi
 
-if ! run_docker compose version >/dev/null 2>&1; then
-  info "Installing docker-compose-plugin..."
-  run_sudo apt-get install -y --no-install-recommends docker-compose-plugin
-fi
-
-run_sudo systemctl enable --now docker >/dev/null 2>&1 || true
-run_sudo usermod -aG docker "$TARGET_USER" || true
-
-success "Docker Compose ready: $(run_docker compose version)"
-
-# ------------------------------------------------------------------------------
-# Step 3: Create Self-Contained Install & Persistent Data Folders
-# ------------------------------------------------------------------------------
-section "3/6 Preparing BORIX directories"
-
-if [ -z "$CLI_DIR" ] && [ "$HAS_TTY" = "true" ]; then
-  INSTALL_DIR="$(prompt_text "Install directory" "$INSTALL_DIR" "Self-contained folder for docker-compose.yml, .env, Caddyfile, and soloist/")"
-fi
-
-if [ -z "$CLI_DATA_DIR" ] && [ "$HAS_TTY" = "true" ]; then
-  DATA_DIR="$(prompt_text "Persistent data directory" "$DATA_DIR" "Stores BORIX config, stations, encrypted Spotify OAuth, 2FA, and Soloist cache.")"
-fi
-
-# Expand leading tilde if entered interactively
+# Expand leading tilde if entered interactively or passed on CLI
 INSTALL_DIR="${INSTALL_DIR/#\~/$TARGET_HOME}"
+ENV_FILE="${INSTALL_DIR}/.env"
+
+if [ "$UPDATE_MODE" = "true" ]; then
+  if [ ! -f "$ENV_FILE" ]; then
+    err "No existing BORIX installation found at ${ENV_FILE}."
+    err "Run install.sh without --update first (or pass --dir /path/to/borix)."
+    exit 1
+  fi
+  if [ -z "$CLI_DATA_DIR" ]; then
+    SAVED_DATA_DIR="$(read_env_val "$ENV_FILE" BORIX_HOST_DATA_DIR)"
+    if [ -n "$SAVED_DATA_DIR" ]; then
+      DATA_DIR="$SAVED_DATA_DIR"
+    fi
+  fi
+fi
+
 DATA_DIR="${DATA_DIR/#\~/$TARGET_HOME}"
 
 mkdir -p "$INSTALL_DIR/soloist" "$DATA_DIR/soloist"
 run_sudo chown -R "${HOST_UID}:${HOST_GID}" "$INSTALL_DIR" "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
-success "Created ${INSTALL_DIR} and ${DATA_DIR} (owned by ${TARGET_USER})."
+if [ "$UPDATE_MODE" != "true" ]; then
+  success "Created ${INSTALL_DIR} and ${DATA_DIR} (owned by ${TARGET_USER})."
+fi
 
 # ------------------------------------------------------------------------------
-# Step 4: Interactive Configuration (.env) — Every Key & Option Skippable
+# Step 4: Configuration (.env) — Interactive on Install, Preserved on Update
 # ------------------------------------------------------------------------------
-section "4/6 Interactive BORIX configuration (press Enter to skip any optional item)"
-
-ENV_FILE="${INSTALL_DIR}/.env"
-
+EXISTING_VERSION="$(read_env_val "$ENV_FILE" BORIX_VERSION)"
 EXISTING_PORT="$(read_env_val "$ENV_FILE" PORT)"
 EXISTING_APP_URL="$(read_env_val "$ENV_FILE" APP_URL)"
 EXISTING_DEVICE_NAME="$(read_env_val "$ENV_FILE" BORIX_DEVICE_NAME)"
@@ -403,78 +450,107 @@ EXISTING_SOLOIST_IMAGE="$(read_env_val "$ENV_FILE" BORIX_SOLOIST_IMAGE)"
 PORT="${EXISTING_PORT:-3000}"
 DEVICE_NAME="${EXISTING_DEVICE_NAME:-BORIX}"
 
-# Optional Cloudflare HTTPS
-BORIX_DOMAIN=""
-CLOUDFLARE_API_TOKEN=""
-USE_HTTPS="false"
-
-default_https="n"
-if [ -n "$EXISTING_DOMAIN" ] && [ -n "$EXISTING_CF_TOKEN" ]; then
-  default_https="y"
-fi
-
-printf "\n"
-if prompt_yes_no "Configure Cloudflare HTTPS reverse proxy (Caddy + DNS-01 TLS)?" "$default_https"; then
-  BORIX_DOMAIN="$(prompt_text "BORIX_DOMAIN (e.g. radio.example.com)" "$EXISTING_DOMAIN")"
-  CLOUDFLARE_API_TOKEN="$(prompt_secret "CLOUDFLARE_API_TOKEN (Zone:Read + DNS:Edit)" "$EXISTING_CF_TOKEN")"
+if [ "$UPDATE_MODE" = "true" ]; then
+  section "1/3 Preserving existing BORIX configuration (${ENV_FILE})"
+  BORIX_DOMAIN="$EXISTING_DOMAIN"
+  CLOUDFLARE_API_TOKEN="$EXISTING_CF_TOKEN"
   if [ -n "$BORIX_DOMAIN" ] && [ -n "$CLOUDFLARE_API_TOKEN" ]; then
     USE_HTTPS="true"
   else
-    warn "Either domain or Cloudflare token was skipped — Caddy HTTPS will not be started automatically."
+    USE_HTTPS="false"
   fi
-fi
-
-# APP_URL (auto-suggest https://domain if HTTPS enabled, otherwise http://pi-ip:3000)
-SUGGESTED_APP_URL="$EXISTING_APP_URL"
-if [ -z "$SUGGESTED_APP_URL" ]; then
-  if [ "$USE_HTTPS" = "true" ]; then
-    SUGGESTED_APP_URL="https://${BORIX_DOMAIN}"
+  APP_URL="${EXISTING_APP_URL:-http://${LAN_IP}:${PORT}}"
+  SPOTIFY_CLIENT_ID="$EXISTING_SPOTIFY_CLIENT_ID"
+  SPOTIFY_CLIENT_SECRET="$EXISTING_SPOTIFY_CLIENT_SECRET"
+  SPOTIFY_SOLOIST_API_KEY="$EXISTING_SOLOIST_KEY"
+  BORIX_AUDIO_DEVICE="${EXISTING_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
+  if [ -n "$EXISTING_INTERNAL_TOKEN" ] && [ "$EXISTING_INTERNAL_TOKEN" != "change-me-local-spotify-bridge-token" ]; then
+    BORIX_INTERNAL_TOKEN="$EXISTING_INTERNAL_TOKEN"
   else
-    SUGGESTED_APP_URL="http://${LAN_IP}:${PORT}"
+    BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
   fi
-fi
-
-printf "\n"
-APP_URL="$(prompt_text "APP_URL" "$SUGGESTED_APP_URL" "Public or LAN URL used for BORIX links and Spotify OAuth callbacks (e.g. https://radio.example.com or http://${LAN_IP}:${PORT}).")"
-if [ -z "$APP_URL" ]; then
-  APP_URL="http://${LAN_IP}:${PORT}"
-fi
-
-# Spotify Web API Keys (OAuth for browsing/playing playlists)
-printf "\n"
-SPOTIFY_CLIENT_ID="$(prompt_text "SPOTIFY_CLIENT_ID" "$EXISTING_SPOTIFY_CLIENT_ID" "From developer.spotify.com/dashboard — optional, skip if you only use Radio.")"
-SPOTIFY_CLIENT_SECRET="$(prompt_secret "SPOTIFY_CLIENT_SECRET" "$EXISTING_SPOTIFY_CLIENT_SECRET")"
-
-# Spotify Soloist API Key
-printf "\n"
-SPOTIFY_SOLOIST_API_KEY="$(prompt_secret "SPOTIFY_SOLOIST_API_KEY" "$EXISTING_SOLOIST_KEY" "Spotify Soloist developer API key — optional, skip if not using Soloist yet.")"
-
-# Optional Audio Device Selection
-printf "\n"
-DEFAULT_AUDIO="${EXISTING_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
-if command -v aplay >/dev/null 2>&1; then
-  APLAY_CARDS="$(aplay -l 2>/dev/null | grep -E '^card ' || true)"
-  if [ -n "$APLAY_CARDS" ]; then
-    printf "${C_DIM}Detected ALSA playback devices:\n%s${C_RESET}\n" "$APLAY_CARDS"
-  fi
-fi
-BORIX_AUDIO_DEVICE="$(prompt_text "BORIX_AUDIO_DEVICE" "$DEFAULT_AUDIO" "Examples: plughw:CARD=Headphones,DEV=0 (3.5mm jack), plughw:CARD=DAC,DEV=0 (USB DAC), or default.")"
-if [ -z "$BORIX_AUDIO_DEVICE" ]; then
-  BORIX_AUDIO_DEVICE="plughw:CARD=Headphones,DEV=0"
-fi
-
-# Auto-generate internal bridge token on fresh install
-if [ -n "$EXISTING_INTERNAL_TOKEN" ] && [ "$EXISTING_INTERNAL_TOKEN" != "change-me-local-spotify-bridge-token" ]; then
-  BORIX_INTERNAL_TOKEN="$EXISTING_INTERNAL_TOKEN"
+  success "Loaded existing settings (version: ${EXISTING_VERSION:-unknown}, HTTPS: ${USE_HTTPS})."
 else
-  BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
+  section "4/6 Interactive BORIX configuration (press Enter to skip any optional item)"
+
+  # Optional Cloudflare HTTPS
+  BORIX_DOMAIN=""
+  CLOUDFLARE_API_TOKEN=""
+  USE_HTTPS="false"
+
+  default_https="n"
+  if [ -n "$EXISTING_DOMAIN" ] && [ -n "$EXISTING_CF_TOKEN" ]; then
+    default_https="y"
+  fi
+
+  printf "\n"
+  if prompt_yes_no "Configure Cloudflare HTTPS reverse proxy (Caddy + DNS-01 TLS)?" "$default_https"; then
+    BORIX_DOMAIN="$(prompt_text "BORIX_DOMAIN (e.g. radio.example.com)" "$EXISTING_DOMAIN")"
+    CLOUDFLARE_API_TOKEN="$(prompt_secret "CLOUDFLARE_API_TOKEN (Zone:Read + DNS:Edit)" "$EXISTING_CF_TOKEN")"
+    if [ -n "$BORIX_DOMAIN" ] && [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+      USE_HTTPS="true"
+    else
+      warn "Either domain or Cloudflare token was skipped — Caddy HTTPS will not be started automatically."
+    fi
+  fi
+
+  # APP_URL (auto-suggest https://domain if HTTPS enabled, otherwise http://pi-ip:3000)
+  SUGGESTED_APP_URL="$EXISTING_APP_URL"
+  if [ -z "$SUGGESTED_APP_URL" ]; then
+    if [ "$USE_HTTPS" = "true" ]; then
+      SUGGESTED_APP_URL="https://${BORIX_DOMAIN}"
+    else
+      SUGGESTED_APP_URL="http://${LAN_IP}:${PORT}"
+    fi
+  fi
+
+  printf "\n"
+  APP_URL="$(prompt_text "APP_URL" "$SUGGESTED_APP_URL" "Public or LAN URL used for BORIX links and Spotify OAuth callbacks (e.g. https://radio.example.com or http://${LAN_IP}:${PORT}).")"
+  if [ -z "$APP_URL" ]; then
+    APP_URL="http://${LAN_IP}:${PORT}"
+  fi
+
+  # Spotify Web API Keys (OAuth for browsing/playing playlists)
+  printf "\n"
+  SPOTIFY_CLIENT_ID="$(prompt_text "SPOTIFY_CLIENT_ID" "$EXISTING_SPOTIFY_CLIENT_ID" "From developer.spotify.com/dashboard — optional, skip if you only use Radio.")"
+  SPOTIFY_CLIENT_SECRET="$(prompt_secret "SPOTIFY_CLIENT_SECRET" "$EXISTING_SPOTIFY_CLIENT_SECRET")"
+
+  # Spotify Soloist API Key
+  printf "\n"
+  SPOTIFY_SOLOIST_API_KEY="$(prompt_secret "SPOTIFY_SOLOIST_API_KEY" "$EXISTING_SOLOIST_KEY" "Spotify Soloist developer API key — optional, skip if not using Soloist yet.")"
+
+  # Optional Audio Device Selection
+  printf "\n"
+  DEFAULT_AUDIO="${EXISTING_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
+  if command -v aplay >/dev/null 2>&1; then
+    APLAY_CARDS="$(aplay -l 2>/dev/null | grep -E '^card ' || true)"
+    if [ -n "$APLAY_CARDS" ]; then
+      printf "${C_DIM}Detected ALSA playback devices:\n%s${C_RESET}\n" "$APLAY_CARDS"
+    fi
+  fi
+  BORIX_AUDIO_DEVICE="$(prompt_text "BORIX_AUDIO_DEVICE" "$DEFAULT_AUDIO" "Examples: plughw:CARD=Headphones,DEV=0 (3.5mm jack), plughw:CARD=DAC,DEV=0 (USB DAC), or default.")"
+  if [ -z "$BORIX_AUDIO_DEVICE" ]; then
+    BORIX_AUDIO_DEVICE="plughw:CARD=Headphones,DEV=0"
+  fi
+
+  # Auto-generate internal bridge token on fresh install
+  if [ -n "$EXISTING_INTERNAL_TOKEN" ] && [ "$EXISTING_INTERNAL_TOKEN" != "change-me-local-spotify-bridge-token" ]; then
+    BORIX_INTERNAL_TOKEN="$EXISTING_INTERNAL_TOKEN"
+  else
+    BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
+  fi
 fi
 
 # ------------------------------------------------------------------------------
 # Step 5: Download & Load Precompiled Images from GitHub Releases
 # ------------------------------------------------------------------------------
-section "5/6 Downloading and loading precompiled Docker images"
+if [ "$UPDATE_MODE" = "true" ]; then
+  section "2/3 Checking GitHub Releases and loading updated Docker images"
+else
+  section "5/6 Downloading and loading precompiled Docker images"
+fi
 
+BORIX_VERSION="$EXISTING_VERSION"
 BORIX_IMAGE="${EXISTING_BORIX_IMAGE:-$DEFAULT_BORIX_IMAGE}"
 BORIX_SOLOIST_IMAGE="${EXISTING_SOLOIST_IMAGE:-$DEFAULT_SOLOIST_IMAGE}"
 
@@ -581,21 +657,35 @@ download_and_load_asset() {
   fi
 }
 
+RESOLVED_TAG=""
 if [ "$SKIP_DOWNLOAD" = "true" ]; then
   warn "Skipping GitHub Release image download (--skip-download)."
 else
   info "Fetching release '${RELEASE_TAG}' from https://github.com/${GITHUB_REPO}..."
   RELEASE_JSON=""
   if RELEASE_JSON="$(fetch_release_json "$GITHUB_REPO" "$RELEASE_TAG" 2>/dev/null)" && [ -n "$RELEASE_JSON" ]; then
-    RESOLVED_TAG="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // "unknown"')"
-    success "Found release ${RESOLVED_TAG} (detected arch: ${ARCH})."
+    RESOLVED_TAG="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // ""')"
+    success "Found release ${RESOLVED_TAG:-unknown} (detected arch: ${ARCH})."
+
+    if [ "$UPDATE_MODE" = "true" ] && [ "$FORCE_UPDATE" != "true" ] && [ -n "$EXISTING_VERSION" ] && [ -n "$RESOLVED_TAG" ] && [ "$EXISTING_VERSION" = "$RESOLVED_TAG" ]; then
+      success "BORIX is already up to date on release ${RESOLVED_TAG}."
+      if [ "$HAS_TTY" = "true" ]; then
+        if ! prompt_yes_no "Re-download images and refresh configuration anyway?" "n"; then
+          info "No changes made."
+          exit 0
+        fi
+      else
+        info "Pass --force to re-download and reinstall ${RESOLVED_TAG}."
+        exit 0
+      fi
+    fi
 
     BORIX_ASSET="$(find_matching_asset "$RELEASE_JSON" "borix" "$ARCH" || true)"
     if [ -n "$BORIX_ASSET" ]; then
       BORIX_IMAGE="$(download_and_load_asset "$BORIX_ASSET" "$BORIX_IMAGE" "BORIX app image")"
       success "Loaded BORIX image: ${BORIX_IMAGE}"
     else
-      warn "No matching BORIX .tar/.tar.gz asset found in release ${RESOLVED_TAG} (expected filename containing 'borix')."
+      warn "No matching BORIX .tar/.tar.gz asset found in release ${RESOLVED_TAG:-unknown} (expected filename containing 'borix')."
     fi
 
     SOLOIST_ASSET="$(find_matching_asset "$RELEASE_JSON" "soloist" "$ARCH" || true)"
@@ -603,21 +693,39 @@ else
       BORIX_SOLOIST_IMAGE="$(download_and_load_asset "$SOLOIST_ASSET" "$BORIX_SOLOIST_IMAGE" "BORIX Soloist image")"
       success "Loaded Soloist image: ${BORIX_SOLOIST_IMAGE}"
     else
-      warn "No matching Soloist .tar/.tar.gz asset found in release ${RESOLVED_TAG} (expected filename containing 'soloist')."
+      warn "No matching Soloist .tar/.tar.gz asset found in release ${RESOLVED_TAG:-unknown} (expected filename containing 'soloist')."
+    fi
+
+    if [ -n "$RESOLVED_TAG" ]; then
+      BORIX_VERSION="$RESOLVED_TAG"
+    fi
+
+    if [ "$UPDATE_MODE" = "true" ] && [ "$USE_HTTPS" = "true" ]; then
+      info "Pulling latest Caddy Cloudflare image..."
+      run_docker pull ghcr.io/caddybuilds/caddy-cloudflare:alpine || warn "Could not pull latest Caddy image; keeping current cached image."
     fi
   else
     warn "Could not fetch release '${RELEASE_TAG}' from https://github.com/${GITHUB_REPO}/releases."
+    if [ "$UPDATE_MODE" = "true" ]; then
+      err "Update aborted because release metadata could not be downloaded."
+      exit 1
+    fi
     warn "Verify that a published release exists, or load images manually with: docker load -i <file>.tar.gz"
   fi
 fi
 
 # ------------------------------------------------------------------------------
-# Step 6: Write .env, Self-Contained docker-compose.yml, Caddyfile & Start Stack
+# Step 6: Write .env, docker-compose.yml, Caddyfile, update.sh & Start Stack
 # ------------------------------------------------------------------------------
-section "6/6 Generating configuration files and starting BORIX"
+if [ "$UPDATE_MODE" = "true" ]; then
+  section "3/3 Refreshing configuration, update helper, and restarting BORIX"
+else
+  section "6/6 Generating configuration files and starting BORIX"
+fi
 
 cat >"$ENV_FILE" <<EOF
 # BORIX Environment Configuration (generated by install.sh)
+BORIX_VERSION=$(env_quote "$BORIX_VERSION")
 BORIX_IMAGE=$(env_quote "$BORIX_IMAGE")
 BORIX_SOLOIST_IMAGE=$(env_quote "$BORIX_SOLOIST_IMAGE")
 
@@ -783,8 +891,97 @@ cat >"$CADDYFILE" <<'EOF'
 }
 EOF
 
+# Generate standalone helper script (~/borix/update.sh) that self-updates via GitHub Releases
+UPDATE_SCRIPT="${INSTALL_DIR}/update.sh"
+LOCAL_INSTALLER="${INSTALL_DIR}/.install.sh"
+
+cat >"$UPDATE_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+# ==============================================================================
+# BORIX — Quick Updater Helper
+# ==============================================================================
+# Fetches the latest install.sh from https://github.com/ZePWN/BORIX/releases
+# (falling back to the local saved copy) and updates BORIX images, Compose
+# configuration, Caddyfile, and this helper while preserving .env and data.
+#
+# Usage:
+#   ./update.sh                 # Update to latest GitHub Release
+#   ./update.sh --tag v1.2.0    # Update or roll back to a specific tag
+#   ./update.sh --force         # Reinstall even if already on latest tag
+# ==============================================================================
+
+set -euo pipefail
+
+GITHUB_REPO="ZePWN/BORIX"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOCAL_FALLBACK="${SCRIPT_DIR}/.install.sh"
+
+TARGET_TAG="latest"
+ARGS=("$@")
+i=0
+while [ "$i" -lt "${#ARGS[@]}" ]; do
+  case "${ARGS[$i]}" in
+    --tag)
+      if [ $((i + 1)) -lt "${#ARGS[@]}" ]; then
+        TARGET_TAG="${ARGS[$((i + 1))]}"
+      fi
+      i=$((i + 2))
+      ;;
+    -h|--help)
+      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      i=$((i + 1))
+      ;;
+  esac
+done
+
+if [ "$TARGET_TAG" = "latest" ]; then
+  REMOTE_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/install.sh"
+else
+  REMOTE_URL="https://github.com/${GITHUB_REPO}/releases/download/${TARGET_TAG}/install.sh"
+fi
+
+TMP_INSTALLER="$(mktemp "${TMPDIR:-/tmp}/borix-install-XXXXXX.sh")"
+trap "rm -f $(printf '%q' "$TMP_INSTALLER")" EXIT
+
+printf '[BORIX] Fetching updater from %s ...\n' "$REMOTE_URL"
+if curl -fsSL "$REMOTE_URL" -o "$TMP_INSTALLER" 2>/dev/null && head -n 1 "$TMP_INSTALLER" | grep -q '^#!.*bash'; then
+  chmod +x "$TMP_INSTALLER"
+  bash "$TMP_INSTALLER" --update --dir "$SCRIPT_DIR" "$@"
+elif [ -f "$LOCAL_FALLBACK" ]; then
+  printf '[BORIX] Release install.sh unavailable; using local saved updater (%s).\n' "$LOCAL_FALLBACK"
+  bash "$LOCAL_FALLBACK" --update --dir "$SCRIPT_DIR" "$@"
+else
+  printf '[ERROR] Could not download install.sh from %s and no local fallback found at %s.\n' "$REMOTE_URL" "$LOCAL_FALLBACK" >&2
+  exit 1
+fi
+EOF
+chmod +x "$UPDATE_SCRIPT"
+
+# Save a local fallback copy of install.sh inside the install folder
+if [ -f "$0" ] && grep -q "BORIX — Raspberry Pi Interactive Installer" "$0" 2>/dev/null; then
+  if [ "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" != "$LOCAL_INSTALLER" ]; then
+    cp "$0" "$LOCAL_INSTALLER"
+    chmod +x "$LOCAL_INSTALLER"
+  fi
+elif [ "$SKIP_DOWNLOAD" != "true" ]; then
+  if [ -n "$RESOLVED_TAG" ]; then
+    SELF_URL="https://github.com/${GITHUB_REPO}/releases/download/${RESOLVED_TAG}/install.sh"
+  else
+    SELF_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/install.sh"
+  fi
+  if curl -fsSL "$SELF_URL" -o "${LOCAL_INSTALLER}.tmp" 2>/dev/null && head -n 1 "${LOCAL_INSTALLER}.tmp" | grep -q '^#!.*bash'; then
+    mv "${LOCAL_INSTALLER}.tmp" "$LOCAL_INSTALLER"
+    chmod +x "$LOCAL_INSTALLER"
+  else
+    rm -f "${LOCAL_INSTALLER}.tmp"
+  fi
+fi
+
 run_sudo chown -R "${HOST_UID}:${HOST_GID}" "$INSTALL_DIR" "$DATA_DIR"
-success "Generated ${ENV_FILE}, ${COMPOSE_FILE}, and ${CADDYFILE}."
+success "Generated ${ENV_FILE}, ${COMPOSE_FILE}, ${CADDYFILE}, and ${UPDATE_SCRIPT}."
 
 # Launch containers only if the BORIX image is present locally
 SOLOIST_BIN_PATH="${INSTALL_DIR}/soloist/soloist"
@@ -794,6 +991,7 @@ run_docker image inspect "$BORIX_IMAGE" >/dev/null 2>&1 && HAS_BORIX_IMG="true"
 run_docker image inspect "$BORIX_SOLOIST_IMAGE" >/dev/null 2>&1 && HAS_SOLOIST_IMG="true"
 
 STARTED_SERVICES=()
+HEALTHY="false"
 if [ "$HAS_BORIX_IMG" = "true" ]; then
   COMPOSE_ARGS=(compose --project-directory "$INSTALL_DIR" -f "$COMPOSE_FILE")
   SERVICES_TO_START=(borix)
@@ -808,12 +1006,11 @@ if [ "$HAS_BORIX_IMG" = "true" ]; then
   fi
 
   info "Starting containers: ${SERVICES_TO_START[*]}..."
-  run_docker "${COMPOSE_ARGS[@]}" up -d "${SERVICES_TO_START[@]}"
+  run_docker "${COMPOSE_ARGS[@]}" up -d --remove-orphans "${SERVICES_TO_START[@]}"
   STARTED_SERVICES=("${SERVICES_TO_START[@]}")
 
   # Wait briefly for BORIX health check
   info "Waiting for BORIX to respond on http://127.0.0.1:${PORT}/api/health ..."
-  HEALTHY="false"
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
       HEALTHY="true"
@@ -833,15 +1030,41 @@ else
   info "  cd ${INSTALL_DIR} && docker compose up -d"
 fi
 
+# Prompt before pruning old Docker images after a healthy update
+if [ "$UPDATE_MODE" = "true" ] && [ "$HEALTHY" = "true" ]; then
+  printf "\n"
+  if prompt_yes_no "Prune old unused Docker images to free SD card space?" "n"; then
+    info "Pruning dangling Docker images..."
+    run_docker image prune -f
+    if [ -n "$EXISTING_BORIX_IMAGE" ] && [ "$EXISTING_BORIX_IMAGE" != "$BORIX_IMAGE" ]; then
+      run_docker image rm "$EXISTING_BORIX_IMAGE" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$EXISTING_SOLOIST_IMAGE" ] && [ "$EXISTING_SOLOIST_IMAGE" != "$BORIX_SOLOIST_IMAGE" ]; then
+      run_docker image rm "$EXISTING_SOLOIST_IMAGE" >/dev/null 2>&1 || true
+    fi
+    success "Old unused BORIX Docker images pruned."
+  else
+    info "Kept previous Docker images for rollback (prune later anytime with: docker image prune -f)."
+  fi
+fi
+
 # ------------------------------------------------------------------------------
 # Final Summary
 # ------------------------------------------------------------------------------
 printf "\n${C_BOLD}${C_GREEN}====================================================${C_RESET}\n"
-printf "${C_BOLD}  BORIX installation complete${C_RESET}\n"
+if [ "$UPDATE_MODE" = "true" ]; then
+  printf "${C_BOLD}  BORIX update complete${C_RESET}\n"
+else
+  printf "${C_BOLD}  BORIX installation complete${C_RESET}\n"
+fi
 printf "${C_BOLD}${C_GREEN}====================================================${C_RESET}\n"
+if [ -n "$BORIX_VERSION" ]; then
+  printf "  Version        : %s\n" "$BORIX_VERSION"
+fi
 printf "  Install folder : %s\n" "$INSTALL_DIR"
 printf "  Data folder    : %s\n" "$DATA_DIR"
 printf "  BORIX URL      : %s\n" "$APP_URL"
+printf "  Update helper  : %s\n" "$UPDATE_SCRIPT"
 if [ "${#STARTED_SERVICES[@]}" -gt 0 ]; then
   printf "  Started        : %s\n" "${STARTED_SERVICES[*]}"
 fi
@@ -864,4 +1087,7 @@ if [ "$USE_HTTPS" = "false" ]; then
   printf "  cd %s && docker compose --profile https up -d\n" "$INSTALL_DIR"
 fi
 
-printf "\n${C_DIM}Note: If Docker was newly installed, log out and back in once so '%s' can run docker without sudo.${C_RESET}\n\n" "$TARGET_USER"
+if [ "$UPDATE_MODE" != "true" ]; then
+  printf "\n${C_DIM}Note: If Docker was newly installed, log out and back in once so '%s' can run docker without sudo.${C_RESET}\n" "$TARGET_USER"
+fi
+printf "\n"
