@@ -1568,6 +1568,27 @@ async function startServer(): Promise<void> {
   if (!IS_PROD) {
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
+      plugins: [
+        {
+          name: 'borix-safe-vite-client',
+          transform(code, id) {
+            if (!id.includes('vite/dist/client/client.mjs') && !id.endsWith('/@vite/client')) {
+              return null;
+            }
+            let patched = code.replace(
+              'ws.send(JSON.stringify(data));',
+              'if (ws && ws.readyState === 1) ws.send(JSON.stringify(data));'
+            );
+            if (hmrDisabled) {
+              patched = patched.replace(
+                'await wsTransport.connect(handlers);',
+                'return;'
+              );
+            }
+            return patched === code ? null : { code: patched, map: null };
+          },
+        },
+      ],
       server: {
         middlewareMode: true,
         allowedHosts: true,
