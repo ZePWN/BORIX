@@ -28,6 +28,18 @@ if [ -z "${SPOTIFY_SOLOIST_API_KEY:-}" ]; then
   exit 1
 fi
 
+# Ensure a writable HOME and cache directory when running as non-root UID without an /etc/passwd entry
+CACHE_DIR="${SOLOIST_CACHE_DIR:-/data/cache}"
+if mkdir -p "$CACHE_DIR" 2>/dev/null && [ -w "$CACHE_DIR" ]; then
+  export HOME="/data"
+  export XDG_CACHE_HOME="$CACHE_DIR"
+else
+  CACHE_DIR="/tmp/soloist-cache"
+  mkdir -p "$CACHE_DIR"
+  export HOME="/tmp"
+  export XDG_CACHE_HOME="$CACHE_DIR"
+fi
+
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 HOST_PW_SOCK="${RUNTIME_DIR}/pipewire-0"
 HOST_PA_SOCK="${RUNTIME_DIR}/pulse/native"
@@ -94,9 +106,10 @@ else
   echo "[BORIX Soloist]   sudo loginctl enable-linger \"\$USER\" && systemctl --user enable --now pipewire pipewire-pulse wireplumber"
 fi
 
-echo "[BORIX Soloist] Starting Spotify Soloist as '${DEVICE_NAME}' on ws://${WS_BIND} (uid: $(id -u), pulse: ${PULSE_SERVER:-pipewire})"
+echo "[BORIX Soloist] Starting Spotify Soloist as '${DEVICE_NAME}' on ws://${WS_BIND} (uid: $(id -u), cache: ${CACHE_DIR}, pulse: ${PULSE_SERVER:-pipewire})"
 exec "$SOLOIST_BIN" \
   --device-name "$DEVICE_NAME" \
   --api-key "$SPOTIFY_SOLOIST_API_KEY" \
   --ws "$WS_BIND" \
+  --cache-dir "$CACHE_DIR" \
   -D /data

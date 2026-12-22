@@ -57,6 +57,8 @@ services:
       BORIX_AUDIO_DEVICE: ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
       SPOTIFY_SOLOIST_API_KEY: ${SPOTIFY_SOLOIST_API_KEY:-}
       SOLOIST_WS_BIND: 127.0.0.1:8080
+      HOME: /data
+      XDG_CACHE_HOME: /data/cache
       XDG_RUNTIME_DIR: /run/user/${HOST_UID:-1000}
       PULSE_SERVER: unix:/run/user/${HOST_UID:-1000}/pulse/native
     volumes:
