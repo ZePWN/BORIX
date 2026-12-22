@@ -18,6 +18,7 @@
 # Optional flags:
 #   --update              Update an existing install (keep .env, refresh images & configs)
 #   --force               Re-download and reinstall even if already on the target version
+#   --fresh               Ignore any saved setup checkpoint and start from the beginning
 #   --tag v1.0.0          Install or update to a specific release tag (default: latest)
 #   --dir /path/to/borix  Install directory (default: ~/borix)
 #   --data-dir /path      Persistent data directory (default: ~/.borix-data)
@@ -36,6 +37,8 @@ DEFAULT_SOLOIST_IMAGE="${BORIX_SOLOIST_IMAGE:-borix-soloist:latest}"
 SKIP_DOWNLOAD="false"
 UPDATE_MODE="false"
 FORCE_UPDATE="false"
+FRESH_INSTALL="false"
+RESUME_ACTIVE="false"
 
 # ------------------------------------------------------------------------------
 # Terminal Colors & Logging Helpers
@@ -54,6 +57,7 @@ fi
 
 info()    { printf "${C_CYAN}[BORIX]${C_RESET} %s\n" "$*"; }
 success() { printf "${C_GREEN}[  OK ]${C_RESET} %s\n" "$*"; }
+skip()    { printf "${C_DIM}[SKIP ]${C_RESET} %s\n" "$*"; }
 warn()    { printf "${C_AMBER}[WARN ]${C_RESET} %s\n" "$*"; }
 err()     { printf "${C_RED}[ERROR]${C_RESET} %s\n" "$*" >&2; }
 section() {
@@ -77,6 +81,10 @@ while [ $# -gt 0 ]; do
       FORCE_UPDATE="true"
       shift
       ;;
+    --fresh)
+      FRESH_INSTALL="true"
+      shift
+      ;;
     --tag)
       CLI_TAG="${2:-}"
       shift 2
@@ -94,7 +102,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -131,6 +139,7 @@ fi
 INSTALL_DIR="${CLI_DIR:-${TARGET_HOME}/borix}"
 DATA_DIR="${CLI_DATA_DIR:-${TARGET_HOME}/.borix-data}"
 RELEASE_TAG="${CLI_TAG:-$DEFAULT_RELEASE_TAG}"
+STATE_FILE="${TARGET_HOME}/.borix-install-state"
 
 run_sudo() {
   if [ "$(id -u)" -eq 0 ]; then
@@ -254,7 +263,7 @@ prompt_yes_no() {
   fi
 }
 
-# Safely read a KEY=VALUE entry from an existing .env without sourcing arbitrary code
+# Safely read a KEY=VALUE entry from an existing .env or checkpoint without sourcing arbitrary code
 read_env_val() {
   local file="$1"
   local key="$2"
@@ -263,21 +272,92 @@ read_env_val() {
   line="$(grep -E "^[[:space:]]*${key}=" "$file" | tail -n 1 || true)"
   [ -n "$line" ] || return 0
   line="${line#*=}"
-  # Strip optional surrounding single or double quotes
-  line="${line#\"}"
-  line="${line%\"}"
-  line="${line#\'}"
-  line="${line%\'}"
+  # Strip optional surrounding double or single quotes and unescape standard sequences
+  if [ "${line#\"}" != "$line" ] && [ "${line%\"}" != "$line" ]; then
+    line="${line#\"}"
+    line="${line%\"}"
+    line="${line//\\\"/\"}"
+    line="${line//\\\$/\$}"
+    line="${line//\\\\/\\}"
+  else
+    line="${line#\'}"
+    line="${line%\'}"
+  fi
   printf '%s' "$line"
 }
 
-# Escape value safely inside double-quoted .env entries
+# Escape value safely inside double-quoted .env / checkpoint entries
 env_quote() {
   local val="$1"
   val="${val//\\/\\\\}"
   val="${val//\"/\\\"}"
   val="${val//\$/\\\$}"
   printf '"%s"' "$val"
+}
+
+# ------------------------------------------------------------------------------
+# Resumable Setup Checkpoint Helpers (~/.borix-install-state, mode 0600)
+# ------------------------------------------------------------------------------
+state_get() {
+  local key="$1"
+  read_env_val "$STATE_FILE" "$key"
+}
+
+state_set() {
+  local key="$1"
+  local val="${2:-}"
+  [ "$UPDATE_MODE" = "true" ] && return 0
+
+  local tmp_state=""
+  tmp_state="$(mktemp "${TARGET_HOME}/.borix-install-state.tmp.XXXXXX")"
+  chmod 600 "$tmp_state"
+  if [ -f "$STATE_FILE" ]; then
+    grep -Ev "^[[:space:]]*${key}=" "$STATE_FILE" >"$tmp_state" || true
+  fi
+  printf '%s=%s\n' "$key" "$(env_quote "$val")" >>"$tmp_state"
+  if [ "$(id -u)" -eq 0 ]; then
+    chown "${HOST_UID}:${HOST_GID}" "$tmp_state"
+  fi
+  mv "$tmp_state" "$STATE_FILE"
+  chmod 600 "$STATE_FILE"
+}
+
+state_clear() {
+  rm -f "$STATE_FILE"
+}
+
+on_setup_failure() {
+  local exit_code="$?"
+  if [ "$UPDATE_MODE" != "true" ] && [ -f "$STATE_FILE" ]; then
+    printf "\n" >&2
+    warn "Setup did not finish (exit code ${exit_code})."
+    warn "Your choices and progress are saved in ${STATE_FILE} (mode 0600)."
+    info "Re-run install.sh anytime to resume where you left off, or pass --fresh to start over."
+  fi
+  exit "$exit_code"
+}
+
+# ------------------------------------------------------------------------------
+# Bold Retro Hi-Fi FIGlet Header
+# ------------------------------------------------------------------------------
+print_banner() {
+  local mode_label="Release Installer"
+  if [ "$UPDATE_MODE" = "true" ]; then
+    mode_label="Updater"
+  fi
+
+  printf "\n"
+  printf "${C_DIM}  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_RESET}\n"
+  printf "${C_BOLD}${C_AMBER}    ██████╗  ██████╗ ██████╗ ██╗██╗  ██╗${C_RESET}\n"
+  printf "${C_BOLD}${C_AMBER}    ██╔══██╗██╔═══██╗██╔══██╗██║╚██╗██╔╝${C_RESET}\n"
+  printf "${C_BOLD}${C_AMBER}    ██████╔╝██║   ██║██████╔╝██║ ╚███╔╝${C_RESET}\n"
+  printf "${C_BOLD}${C_AMBER}    ██╔══██╗██║   ██║██╔══██╗██║ ██╔██╗${C_RESET}\n"
+  printf "${C_BOLD}${C_AMBER}    ██████╔╝╚██████╔╝██║  ██║██║██╔╝ ██╗${C_RESET}\n"
+  printf "${C_BOLD}${C_AMBER}    ╚═════╝  ╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝${C_RESET}\n"
+  printf "${C_BOLD}    Raspberry Pi Network Radio & Spotify Connect Receiver${C_RESET}\n"
+  printf "${C_DIM}  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_RESET}\n"
+  printf "${C_DIM}    Mode: %s  |  User: %s (%s:%s)  |  Arch: %s  |  IP: %s${C_RESET}\n\n" \
+    "$mode_label" "$TARGET_USER" "$HOST_UID" "$HOST_GID" "$ARCH" "$LAN_IP"
 }
 
 # ------------------------------------------------------------------------------
@@ -301,14 +381,7 @@ detect_lan_ip() {
 ARCH="$(detect_arch)"
 LAN_IP="$(detect_lan_ip)"
 
-printf "\n${C_BOLD}${C_AMBER}====================================================${C_RESET}\n"
-if [ "$UPDATE_MODE" = "true" ]; then
-  printf "${C_BOLD}  BORIX — Raspberry Pi Updater${C_RESET}\n"
-else
-  printf "${C_BOLD}  BORIX — Raspberry Pi Release Installer${C_RESET}\n"
-fi
-printf "${C_DIM}  User: %s (UID %s:%s)  |  Arch: %s  |  IP: %s${C_RESET}\n" "$TARGET_USER" "$HOST_UID" "$HOST_GID" "$ARCH" "$LAN_IP"
-printf "${C_BOLD}${C_AMBER}====================================================${C_RESET}\n"
+print_banner
 
 if [ "$UPDATE_MODE" = "true" ]; then
   if ! command -v docker >/dev/null 2>&1; then
@@ -326,77 +399,147 @@ else
     exit 1
   fi
 
+  # Check for an interrupted previous setup checkpoint
+  if [ "$FRESH_INSTALL" = "true" ]; then
+    if [ -f "$STATE_FILE" ]; then
+      state_clear
+      info "Cleared previous setup checkpoint (--fresh)."
+    fi
+  elif [ -f "$STATE_FILE" ]; then
+    COMPLETED_SUMMARY=()
+    [ "$(state_get STEP_HOST_PACKAGES)" = "done" ] && COMPLETED_SUMMARY+=("Host packages")
+    [ "$(state_get STEP_DOCKER)" = "done" ]        && COMPLETED_SUMMARY+=("Docker")
+    [ "$(state_get STEP_DIRS)" = "done" ]          && COMPLETED_SUMMARY+=("Directories")
+    [ "$(state_get STEP_CONFIG)" = "done" ]        && COMPLETED_SUMMARY+=("Configuration")
+    [ "$(state_get STEP_BORIX_IMAGE)" = "done" ]   && COMPLETED_SUMMARY+=("BORIX image")
+    [ "$(state_get STEP_SOLOIST_IMAGE)" = "done" ] && COMPLETED_SUMMARY+=("Soloist image")
+
+    warn "Found an unfinished BORIX setup checkpoint (${STATE_FILE})."
+    if [ "${#COMPLETED_SUMMARY[@]}" -gt 0 ]; then
+      info "Completed steps: $(IFS=', '; printf '%s' "${COMPLETED_SUMMARY[*]}")"
+    else
+      info "Saved partial choices from your previous attempt."
+    fi
+
+    if prompt_yes_no "Resume setup from where you left off?" "y"; then
+      RESUME_ACTIVE="true"
+      success "Resuming previous setup."
+    else
+      state_clear
+      info "Cleared saved checkpoint. Starting fresh."
+    fi
+  fi
+
+  # Install failure/interrupt hint trap so any mid-run error clearly notes resume support
+  trap 'on_setup_failure' ERR INT TERM
+
   # ----------------------------------------------------------------------------
   # Step 1: Install Required Host System Packages & Configure PipeWire Audio
   # ----------------------------------------------------------------------------
-  section "1/6 Installing host packages and PipeWire audio stack"
+  if [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_HOST_PACKAGES)" = "done" ]; then
+    section "1/6 Host packages and PipeWire audio stack"
+    skip "Already completed in previous run."
+  else
+    section "1/6 Installing host packages and PipeWire audio stack"
 
-  info "Updating apt package index and installing required host packages..."
-  run_sudo apt-get update -qq
-  run_sudo apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    gzip \
-    jq \
-    openssl \
-    alsa-utils \
-    pipewire \
-    pipewire-pulse \
-    pipewire-alsa \
-    wireplumber
+    info "Updating apt package index and installing required host packages..."
+    run_sudo apt-get update -qq
+    run_sudo apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      gzip \
+      jq \
+      openssl \
+      alsa-utils \
+      pipewire \
+      pipewire-pulse \
+      pipewire-alsa \
+      wireplumber
 
-  info "Adding '${TARGET_USER}' to the 'audio' group..."
-  run_sudo usermod -aG audio "$TARGET_USER" || true
+    info "Adding '${TARGET_USER}' to the 'audio' group..."
+    run_sudo usermod -aG audio "$TARGET_USER" || true
 
-  if command -v loginctl >/dev/null 2>&1; then
-    info "Enabling systemd user lingering for '${TARGET_USER}' (keeps PipeWire alive after logout/reboot)..."
-    run_sudo loginctl enable-linger "$TARGET_USER" || warn "Could not enable linger automatically."
+    if command -v loginctl >/dev/null 2>&1; then
+      info "Enabling systemd user lingering for '${TARGET_USER}' (keeps PipeWire alive after logout/reboot)..."
+      run_sudo loginctl enable-linger "$TARGET_USER" || warn "Could not enable linger automatically."
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+      info "Starting PipeWire & WirePlumber user audio services..."
+      run_as_user env XDG_RUNTIME_DIR="/run/user/${HOST_UID}" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${HOST_UID}/bus" \
+        systemctl --user enable --now pipewire pipewire-pulse wireplumber >/dev/null 2>&1 || \
+        warn "PipeWire user service could not be started in this shell; it will start automatically after reboot."
+    fi
+
+    state_set STEP_HOST_PACKAGES "done"
+    success "Host packages and audio stack configured."
   fi
-
-  if command -v systemctl >/dev/null 2>&1; then
-    info "Starting PipeWire & WirePlumber user audio services..."
-    run_as_user env XDG_RUNTIME_DIR="/run/user/${HOST_UID}" \
-      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${HOST_UID}/bus" \
-      systemctl --user enable --now pipewire pipewire-pulse wireplumber >/dev/null 2>&1 || \
-      warn "PipeWire user service could not be started in this shell; it will start automatically after reboot."
-  fi
-
-  success "Host packages and audio stack configured."
 
   # ----------------------------------------------------------------------------
   # Step 2: Install Docker Engine & Docker Compose v2
   # ----------------------------------------------------------------------------
-  section "2/6 Checking Docker Engine and Docker Compose"
-
-  if ! command -v docker >/dev/null 2>&1; then
-    info "Docker not found. Installing Docker Engine via official get.docker.com script..."
-    curl -fsSL https://get.docker.com | run_sudo sh
-    success "Docker Engine installed."
+  if [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_DOCKER)" = "done" ] && command -v docker >/dev/null 2>&1 && run_docker compose version >/dev/null 2>&1; then
+    section "2/6 Docker Engine and Docker Compose"
+    skip "Already verified in previous run: $(docker --version)"
   else
-    success "Docker already installed: $(docker --version)"
+    section "2/6 Checking Docker Engine and Docker Compose"
+
+    if ! command -v docker >/dev/null 2>&1; then
+      info "Docker not found. Installing Docker Engine via official get.docker.com script..."
+      curl -fsSL https://get.docker.com | run_sudo sh
+      success "Docker Engine installed."
+    else
+      success "Docker already installed: $(docker --version)"
+    fi
+
+    if ! run_docker compose version >/dev/null 2>&1; then
+      info "Installing docker-compose-plugin..."
+      run_sudo apt-get install -y --no-install-recommends docker-compose-plugin
+    fi
+
+    run_sudo systemctl enable --now docker >/dev/null 2>&1 || true
+    run_sudo usermod -aG docker "$TARGET_USER" || true
+
+    state_set STEP_DOCKER "done"
+    success "Docker Compose ready: $(run_docker compose version)"
   fi
-
-  if ! run_docker compose version >/dev/null 2>&1; then
-    info "Installing docker-compose-plugin..."
-    run_sudo apt-get install -y --no-install-recommends docker-compose-plugin
-  fi
-
-  run_sudo systemctl enable --now docker >/dev/null 2>&1 || true
-  run_sudo usermod -aG docker "$TARGET_USER" || true
-
-  success "Docker Compose ready: $(run_docker compose version)"
 
   # ----------------------------------------------------------------------------
   # Step 3: Create Self-Contained Install & Persistent Data Folders
   # ----------------------------------------------------------------------------
-  section "3/6 Preparing BORIX directories"
+  if [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_DIRS)" = "done" ]; then
+    section "3/6 Preparing BORIX directories"
+    SAVED_INSTALL_DIR="$(state_get INSTALL_DIR)"
+    SAVED_STATE_DATA_DIR="$(state_get DATA_DIR)"
+    if [ -z "$CLI_DIR" ] && [ -n "$SAVED_INSTALL_DIR" ]; then
+      INSTALL_DIR="$SAVED_INSTALL_DIR"
+    fi
+    if [ -z "$CLI_DATA_DIR" ] && [ -n "$SAVED_STATE_DATA_DIR" ]; then
+      DATA_DIR="$SAVED_STATE_DATA_DIR"
+    fi
+    skip "Using saved directories: ${INSTALL_DIR} & ${DATA_DIR}"
+  else
+    section "3/6 Preparing BORIX directories"
 
-  if [ -z "$CLI_DIR" ] && [ "$HAS_TTY" = "true" ]; then
-    INSTALL_DIR="$(prompt_text "Install directory" "$INSTALL_DIR" "Self-contained folder for docker-compose.yml, .env, Caddyfile, and soloist/")"
-  fi
+    SAVED_INSTALL_DIR="$(state_get INSTALL_DIR)"
+    SAVED_STATE_DATA_DIR="$(state_get DATA_DIR)"
+    if [ "$RESUME_ACTIVE" = "true" ] && [ -z "$CLI_DIR" ] && [ -n "$SAVED_INSTALL_DIR" ]; then
+      INSTALL_DIR="$SAVED_INSTALL_DIR"
+    fi
+    if [ "$RESUME_ACTIVE" = "true" ] && [ -z "$CLI_DATA_DIR" ] && [ -n "$SAVED_STATE_DATA_DIR" ]; then
+      DATA_DIR="$SAVED_STATE_DATA_DIR"
+    fi
 
-  if [ -z "$CLI_DATA_DIR" ] && [ "$HAS_TTY" = "true" ]; then
-    DATA_DIR="$(prompt_text "Persistent data directory" "$DATA_DIR" "Stores BORIX config, stations, encrypted Spotify OAuth, 2FA, and Soloist cache.")"
+    if [ -z "$CLI_DIR" ] && [ "$HAS_TTY" = "true" ]; then
+      INSTALL_DIR="$(prompt_text "Install directory" "$INSTALL_DIR" "Self-contained folder for docker-compose.yml, .env, Caddyfile, and soloist/")"
+    fi
+    state_set INSTALL_DIR "$INSTALL_DIR"
+
+    if [ -z "$CLI_DATA_DIR" ] && [ "$HAS_TTY" = "true" ]; then
+      DATA_DIR="$(prompt_text "Persistent data directory" "$DATA_DIR" "Stores BORIX config, stations, encrypted Spotify OAuth, 2FA, and Soloist cache.")"
+    fi
+    state_set DATA_DIR "$DATA_DIR"
   fi
 fi
 
@@ -425,7 +568,12 @@ run_sudo chown -R "${HOST_UID}:${HOST_GID}" "$INSTALL_DIR" "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
 if [ "$UPDATE_MODE" != "true" ]; then
-  success "Created ${INSTALL_DIR} and ${DATA_DIR} (owned by ${TARGET_USER})."
+  state_set INSTALL_DIR "$INSTALL_DIR"
+  state_set DATA_DIR "$DATA_DIR"
+  state_set STEP_DIRS "done"
+  if [ "$RESUME_ACTIVE" != "true" ]; then
+    success "Created ${INSTALL_DIR} and ${DATA_DIR} (owned by ${TARGET_USER})."
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -470,8 +618,47 @@ if [ "$UPDATE_MODE" = "true" ]; then
     BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
   fi
   success "Loaded existing settings (version: ${EXISTING_VERSION:-unknown}, HTTPS: ${USE_HTTPS})."
+elif [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_CONFIG)" = "done" ]; then
+  section "4/6 Interactive BORIX configuration"
+  BORIX_DOMAIN="$(state_get BORIX_DOMAIN)"
+  CLOUDFLARE_API_TOKEN="$(state_get CLOUDFLARE_API_TOKEN)"
+  USE_HTTPS="$(state_get USE_HTTPS)"
+  [ "$USE_HTTPS" = "true" ] || USE_HTTPS="false"
+  APP_URL="$(state_get APP_URL)"
+  APP_URL="${APP_URL:-http://${LAN_IP}:${PORT}}"
+  SPOTIFY_CLIENT_ID="$(state_get SPOTIFY_CLIENT_ID)"
+  SPOTIFY_CLIENT_SECRET="$(state_get SPOTIFY_CLIENT_SECRET)"
+  SPOTIFY_SOLOIST_API_KEY="$(state_get SPOTIFY_SOLOIST_API_KEY)"
+  BORIX_AUDIO_DEVICE="$(state_get BORIX_AUDIO_DEVICE)"
+  BORIX_AUDIO_DEVICE="${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
+  BORIX_INTERNAL_TOKEN="$(state_get BORIX_INTERNAL_TOKEN)"
+  if [ -z "$BORIX_INTERNAL_TOKEN" ]; then
+    BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
+  fi
+  skip "Loaded saved configuration choices (APP_URL: ${APP_URL}, HTTPS: ${USE_HTTPS})."
 else
   section "4/6 Interactive BORIX configuration (press Enter to skip any optional item)"
+
+  # Pre-fill from partial checkpoint if resuming mid-step, otherwise fall back to existing .env
+  PRE_DOMAIN="$EXISTING_DOMAIN"
+  PRE_CF_TOKEN="$EXISTING_CF_TOKEN"
+  PRE_APP_URL="$EXISTING_APP_URL"
+  PRE_SPOTIFY_ID="$EXISTING_SPOTIFY_CLIENT_ID"
+  PRE_SPOTIFY_SECRET="$EXISTING_SPOTIFY_CLIENT_SECRET"
+  PRE_SOLOIST_KEY="$EXISTING_SOLOIST_KEY"
+  PRE_AUDIO_DEVICE="$EXISTING_AUDIO_DEVICE"
+  PRE_INTERNAL_TOKEN="$EXISTING_INTERNAL_TOKEN"
+
+  if [ "$RESUME_ACTIVE" = "true" ]; then
+    [ -n "$(state_get BORIX_DOMAIN)" ]            && PRE_DOMAIN="$(state_get BORIX_DOMAIN)"
+    [ -n "$(state_get CLOUDFLARE_API_TOKEN)" ]    && PRE_CF_TOKEN="$(state_get CLOUDFLARE_API_TOKEN)"
+    [ -n "$(state_get APP_URL)" ]                 && PRE_APP_URL="$(state_get APP_URL)"
+    [ -n "$(state_get SPOTIFY_CLIENT_ID)" ]       && PRE_SPOTIFY_ID="$(state_get SPOTIFY_CLIENT_ID)"
+    [ -n "$(state_get SPOTIFY_CLIENT_SECRET)" ]   && PRE_SPOTIFY_SECRET="$(state_get SPOTIFY_CLIENT_SECRET)"
+    [ -n "$(state_get SPOTIFY_SOLOIST_API_KEY)" ] && PRE_SOLOIST_KEY="$(state_get SPOTIFY_SOLOIST_API_KEY)"
+    [ -n "$(state_get BORIX_AUDIO_DEVICE)" ]      && PRE_AUDIO_DEVICE="$(state_get BORIX_AUDIO_DEVICE)"
+    [ -n "$(state_get BORIX_INTERNAL_TOKEN)" ]    && PRE_INTERNAL_TOKEN="$(state_get BORIX_INTERNAL_TOKEN)"
+  fi
 
   # Optional Cloudflare HTTPS
   BORIX_DOMAIN=""
@@ -479,23 +666,29 @@ else
   USE_HTTPS="false"
 
   default_https="n"
-  if [ -n "$EXISTING_DOMAIN" ] && [ -n "$EXISTING_CF_TOKEN" ]; then
+  if [ -n "$PRE_DOMAIN" ] && [ -n "$PRE_CF_TOKEN" ]; then
     default_https="y"
   fi
 
   printf "\n"
   if prompt_yes_no "Configure Cloudflare HTTPS reverse proxy (Caddy + DNS-01 TLS)?" "$default_https"; then
-    BORIX_DOMAIN="$(prompt_text "BORIX_DOMAIN (e.g. radio.example.com)" "$EXISTING_DOMAIN")"
-    CLOUDFLARE_API_TOKEN="$(prompt_secret "CLOUDFLARE_API_TOKEN (Zone:Read + DNS:Edit)" "$EXISTING_CF_TOKEN")"
+    BORIX_DOMAIN="$(prompt_text "BORIX_DOMAIN (e.g. radio.example.com)" "$PRE_DOMAIN")"
+    state_set BORIX_DOMAIN "$BORIX_DOMAIN"
+    CLOUDFLARE_API_TOKEN="$(prompt_secret "CLOUDFLARE_API_TOKEN (Zone:Read + DNS:Edit)" "$PRE_CF_TOKEN")"
+    state_set CLOUDFLARE_API_TOKEN "$CLOUDFLARE_API_TOKEN"
     if [ -n "$BORIX_DOMAIN" ] && [ -n "$CLOUDFLARE_API_TOKEN" ]; then
       USE_HTTPS="true"
     else
       warn "Either domain or Cloudflare token was skipped — Caddy HTTPS will not be started automatically."
     fi
+  else
+    state_set BORIX_DOMAIN ""
+    state_set CLOUDFLARE_API_TOKEN ""
   fi
+  state_set USE_HTTPS "$USE_HTTPS"
 
   # APP_URL (auto-suggest https://domain if HTTPS enabled, otherwise http://pi-ip:3000)
-  SUGGESTED_APP_URL="$EXISTING_APP_URL"
+  SUGGESTED_APP_URL="$PRE_APP_URL"
   if [ -z "$SUGGESTED_APP_URL" ]; then
     if [ "$USE_HTTPS" = "true" ]; then
       SUGGESTED_APP_URL="https://${BORIX_DOMAIN}"
@@ -509,19 +702,23 @@ else
   if [ -z "$APP_URL" ]; then
     APP_URL="http://${LAN_IP}:${PORT}"
   fi
+  state_set APP_URL "$APP_URL"
 
   # Spotify Web API Keys (OAuth for browsing/playing playlists)
   printf "\n"
-  SPOTIFY_CLIENT_ID="$(prompt_text "SPOTIFY_CLIENT_ID" "$EXISTING_SPOTIFY_CLIENT_ID" "From developer.spotify.com/dashboard — optional, skip if you only use Radio.")"
-  SPOTIFY_CLIENT_SECRET="$(prompt_secret "SPOTIFY_CLIENT_SECRET" "$EXISTING_SPOTIFY_CLIENT_SECRET")"
+  SPOTIFY_CLIENT_ID="$(prompt_text "SPOTIFY_CLIENT_ID" "$PRE_SPOTIFY_ID" "From developer.spotify.com/dashboard — optional, skip if you only use Radio.")"
+  state_set SPOTIFY_CLIENT_ID "$SPOTIFY_CLIENT_ID"
+  SPOTIFY_CLIENT_SECRET="$(prompt_secret "SPOTIFY_CLIENT_SECRET" "$PRE_SPOTIFY_SECRET")"
+  state_set SPOTIFY_CLIENT_SECRET "$SPOTIFY_CLIENT_SECRET"
 
   # Spotify Soloist API Key
   printf "\n"
-  SPOTIFY_SOLOIST_API_KEY="$(prompt_secret "SPOTIFY_SOLOIST_API_KEY" "$EXISTING_SOLOIST_KEY" "Spotify Soloist developer API key — optional, skip if not using Soloist yet.")"
+  SPOTIFY_SOLOIST_API_KEY="$(prompt_secret "SPOTIFY_SOLOIST_API_KEY" "$PRE_SOLOIST_KEY" "Spotify Soloist developer API key — optional, skip if not using Soloist yet.")"
+  state_set SPOTIFY_SOLOIST_API_KEY "$SPOTIFY_SOLOIST_API_KEY"
 
   # Optional Audio Device Selection
   printf "\n"
-  DEFAULT_AUDIO="${EXISTING_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
+  DEFAULT_AUDIO="${PRE_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
   if command -v aplay >/dev/null 2>&1; then
     APLAY_CARDS="$(aplay -l 2>/dev/null | grep -E '^card ' || true)"
     if [ -n "$APLAY_CARDS" ]; then
@@ -532,13 +729,16 @@ else
   if [ -z "$BORIX_AUDIO_DEVICE" ]; then
     BORIX_AUDIO_DEVICE="plughw:CARD=Headphones,DEV=0"
   fi
+  state_set BORIX_AUDIO_DEVICE "$BORIX_AUDIO_DEVICE"
 
   # Auto-generate internal bridge token on fresh install
-  if [ -n "$EXISTING_INTERNAL_TOKEN" ] && [ "$EXISTING_INTERNAL_TOKEN" != "change-me-local-spotify-bridge-token" ]; then
-    BORIX_INTERNAL_TOKEN="$EXISTING_INTERNAL_TOKEN"
+  if [ -n "$PRE_INTERNAL_TOKEN" ] && [ "$PRE_INTERNAL_TOKEN" != "change-me-local-spotify-bridge-token" ]; then
+    BORIX_INTERNAL_TOKEN="$PRE_INTERNAL_TOKEN"
   else
     BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
   fi
+  state_set BORIX_INTERNAL_TOKEN "$BORIX_INTERNAL_TOKEN"
+  state_set STEP_CONFIG "done"
 fi
 
 # ------------------------------------------------------------------------------
@@ -553,6 +753,12 @@ fi
 BORIX_VERSION="$EXISTING_VERSION"
 BORIX_IMAGE="${EXISTING_BORIX_IMAGE:-$DEFAULT_BORIX_IMAGE}"
 BORIX_SOLOIST_IMAGE="${EXISTING_SOLOIST_IMAGE:-$DEFAULT_SOLOIST_IMAGE}"
+
+if [ "$RESUME_ACTIVE" = "true" ]; then
+  [ -n "$(state_get BORIX_VERSION)" ]       && BORIX_VERSION="$(state_get BORIX_VERSION)"
+  [ -n "$(state_get BORIX_IMAGE)" ]         && BORIX_IMAGE="$(state_get BORIX_IMAGE)"
+  [ -n "$(state_get BORIX_SOLOIST_IMAGE)" ] && BORIX_SOLOIST_IMAGE="$(state_get BORIX_SOLOIST_IMAGE)"
+fi
 
 fetch_release_json() {
   local repo="$1"
@@ -625,45 +831,198 @@ find_matching_asset() {
   printf '%s' "$candidates" | jq -c '.[0]'
 }
 
+prompt_retry_action() {
+  local context="$1"
+  local allow_skip="${2:-true}"
+  local reply=""
+
+  if [ "$HAS_TTY" != "true" ]; then
+    printf 'abort'
+    return
+  fi
+
+  while true; do
+    if [ "$allow_skip" = "true" ]; then
+      printf "${C_AMBER}${C_BOLD}%s${C_RESET} — [R]etry, [s]kip, or [a]bort? [R/s/a]: " "$context" >"$TTY_IN"
+    else
+      printf "${C_AMBER}${C_BOLD}%s${C_RESET} — [R]etry or [a]bort? [R/a]: " "$context" >"$TTY_IN"
+    fi
+    IFS= read -r reply <"$TTY_IN" || reply="a"
+    reply="$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]')"
+    case "$reply" in
+      ""|r|retry)
+        printf 'retry'
+        return
+        ;;
+      s|skip)
+        if [ "$allow_skip" = "true" ]; then
+          printf 'skip'
+          return
+        fi
+        ;;
+      a|abort|q|quit)
+        printf 'abort'
+        return
+        ;;
+    esac
+  done
+}
+
+LAST_LOADED_IMAGE=""
+
+# Downloads a release archive into SD-card storage (${INSTALL_DIR}/.tmp — NOT /tmp RAM tmpfs)
+# and loads it into Docker, pausing for Retry/Skip/Abort on any failure.
+# Returns 0 on success (sets LAST_LOADED_IMAGE), 2 if skipped by user, exits 1 on abort.
 download_and_load_asset() {
   local asset_json="$1"
   local fallback_image="$2"
   local label="$3"
 
-  local name dl_url tmp_file load_out loaded_img
+  local name dl_url size_bytes size_mb avail_mb tmp_dir tmp_file
+  local curl_rc load_rc load_out loaded_img action use_resume
+
   name="$(printf '%s' "$asset_json" | jq -r '.name')"
   dl_url="$(printf '%s' "$asset_json" | jq -r '.browser_download_url')"
+  size_bytes="$(printf '%s' "$asset_json" | jq -r '.size // 0')"
+  size_mb=$(( (size_bytes + 1048575) / 1048576 ))
 
-  tmp_file="$(mktemp "${TMPDIR:-/tmp}/borix-img-XXXXXX-${name}")"
-  # Ensure temporary archive is always cleaned up even on error/interrupt
-  trap "rm -f $(printf '%q' "$tmp_file")" RETURN
+  # Store temporary archive on disk inside INSTALL_DIR (avoids Raspberry Pi /tmp RAM tmpfs limit)
+  tmp_dir="${INSTALL_DIR}/.tmp"
+  mkdir -p "$tmp_dir"
+  tmp_file="${tmp_dir}/${name}.part"
+  use_resume="true"
 
-  info "Downloading ${label} (${name})..."
-  curl -fL --progress-bar -o "$tmp_file" "$dl_url"
+  while true; do
+    avail_mb="$(df -Pm "$tmp_dir" 2>/dev/null | awk 'NR==2 {print $4}' || echo "")"
+    if [ -n "$avail_mb" ] && [ "$size_mb" -gt 0 ] && [ "$avail_mb" -lt $((size_mb + 128)) ]; then
+      warn "Low disk space in ${INSTALL_DIR}: ${avail_mb} MB free, archive is ${size_mb} MB (Docker also needs space to unpack)."
+      warn "Tip: Free space in another terminal (e.g. 'docker system prune -af') before retrying."
+    fi
 
-  info "Loading ${name} into Docker (this may take a minute on a Raspberry Pi)..."
-  load_out="$(run_docker load -i "$tmp_file")"
-  printf '%s\n' "$load_out" >&2
+    if [ "$size_mb" -gt 0 ]; then
+      info "Downloading ${label} (${name}, ~${size_mb} MB) to ${tmp_dir} ..."
+    else
+      info "Downloading ${label} (${name}) to ${tmp_dir} ..."
+    fi
 
-  # Remove downloaded tarball immediately to free SD card space before next image
-  rm -f "$tmp_file"
-  trap - RETURN
+    curl_rc=0
+    if [ "$use_resume" = "true" ] && [ -f "$tmp_file" ]; then
+      curl -fL --progress-bar --retry 3 --retry-delay 3 -C - -o "$tmp_file" "$dl_url" || curl_rc=$?
+    else
+      rm -f "$tmp_file"
+      curl -fL --progress-bar --retry 3 --retry-delay 3 -o "$tmp_file" "$dl_url" || curl_rc=$?
+    fi
 
-  loaded_img="$(printf '%s\n' "$load_out" | awk -F'Loaded image: ' '/Loaded image: /{print $2}' | tail -n 1 | tr -d '\r')"
-  if [ -n "$loaded_img" ]; then
-    printf '%s' "$loaded_img"
-  else
-    printf '%s' "$fallback_image"
-  fi
+    if [ "$curl_rc" -ne 0 ]; then
+      err "Download failed for ${name} (curl exit code ${curl_rc})."
+      if [ "$curl_rc" -eq 23 ]; then
+        err "curl (23) means writing to disk failed (out of space or permission error in ${tmp_dir})."
+        df -h "$tmp_dir" >&2 || true
+      elif [ "$curl_rc" -eq 33 ] || [ "$curl_rc" -eq 22 ]; then
+        # Range/resume or HTTP error — start fresh on next retry
+        rm -f "$tmp_file"
+      fi
+
+      action="$(prompt_retry_action "Download failed for ${label}" "true")"
+      case "$action" in
+        retry)
+          # If a resumed attempt failed, fall back to a clean download next try
+          if [ "$curl_rc" -eq 33 ] || [ "$curl_rc" -eq 22 ]; then
+            use_resume="false"
+          else
+            use_resume="true"
+          fi
+          continue
+          ;;
+        skip)
+          rm -f "$tmp_file"
+          rmdir "$tmp_dir" 2>/dev/null || true
+          warn "Skipped ${label} at your request."
+          return 2
+          ;;
+        *)
+          rm -f "$tmp_file"
+          rmdir "$tmp_dir" 2>/dev/null || true
+          err "Aborting setup due to download failure."
+          return 1
+          ;;
+      esac
+    fi
+
+    info "Loading ${name} into Docker (this may take a minute on a Raspberry Pi)..."
+    load_rc=0
+    load_out=""
+    load_out="$(run_docker load -i "$tmp_file" 2>&1)" || load_rc=$?
+    printf '%s\n' "$load_out"
+
+    if [ "$load_rc" -ne 0 ]; then
+      err "docker load failed for ${name} (exit code ${load_rc})."
+      rm -f "$tmp_file"
+      use_resume="false"
+      action="$(prompt_retry_action "Failed to load ${label} into Docker" "true")"
+      case "$action" in
+        retry)
+          continue
+          ;;
+        skip)
+          rmdir "$tmp_dir" 2>/dev/null || true
+          warn "Skipped ${label} at your request."
+          return 2
+          ;;
+        *)
+          rmdir "$tmp_dir" 2>/dev/null || true
+          err "Aborting setup due to docker load failure."
+          return 1
+          ;;
+      esac
+    fi
+
+    # Remove downloaded tarball immediately to free SD card space before next image
+    rm -f "$tmp_file"
+    rmdir "$tmp_dir" 2>/dev/null || true
+
+    loaded_img="$(printf '%s\n' "$load_out" | awk -F'Loaded image: ' '/Loaded image: /{print $2}' | tail -n 1 | tr -d '\r')"
+    if [ -n "$loaded_img" ]; then
+      LAST_LOADED_IMAGE="$loaded_img"
+    else
+      LAST_LOADED_IMAGE="$fallback_image"
+    fi
+    return 0
+  done
 }
 
 RESOLVED_TAG=""
 if [ "$SKIP_DOWNLOAD" = "true" ]; then
   warn "Skipping GitHub Release image download (--skip-download)."
 else
-  info "Fetching release '${RELEASE_TAG}' from https://github.com/${GITHUB_REPO}..."
   RELEASE_JSON=""
-  if RELEASE_JSON="$(fetch_release_json "$GITHUB_REPO" "$RELEASE_TAG" 2>/dev/null)" && [ -n "$RELEASE_JSON" ]; then
+  while true; do
+    info "Fetching release '${RELEASE_TAG}' from https://github.com/${GITHUB_REPO}..."
+    if RELEASE_JSON="$(fetch_release_json "$GITHUB_REPO" "$RELEASE_TAG" 2>/dev/null)" && [ -n "$RELEASE_JSON" ]; then
+      break
+    fi
+
+    err "Could not fetch release '${RELEASE_TAG}' from https://github.com/${GITHUB_REPO}/releases."
+    if [ "$UPDATE_MODE" = "true" ]; then
+      action="$(prompt_retry_action "Failed to reach GitHub Releases" "false")"
+    else
+      action="$(prompt_retry_action "Failed to reach GitHub Releases" "true")"
+    fi
+    case "$action" in
+      retry) continue ;;
+      skip)
+        warn "Skipping GitHub Release download. You can load images manually later with: docker load -i <file>.tar.gz"
+        RELEASE_JSON=""
+        break
+        ;;
+      *)
+        err "Aborting because release metadata could not be downloaded."
+        exit 1
+        ;;
+    esac
+  done
+
+  if [ -n "$RELEASE_JSON" ]; then
     RESOLVED_TAG="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // ""')"
     success "Found release ${RESOLVED_TAG:-unknown} (detected arch: ${ARCH})."
 
@@ -680,20 +1039,45 @@ else
       fi
     fi
 
-    BORIX_ASSET="$(find_matching_asset "$RELEASE_JSON" "borix" "$ARCH" || true)"
-    if [ -n "$BORIX_ASSET" ]; then
-      BORIX_IMAGE="$(download_and_load_asset "$BORIX_ASSET" "$BORIX_IMAGE" "BORIX app image")"
-      success "Loaded BORIX image: ${BORIX_IMAGE}"
+    if [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_BORIX_IMAGE)" = "done" ] && run_docker image inspect "$BORIX_IMAGE" >/dev/null 2>&1; then
+      skip "BORIX image already loaded in previous run (${BORIX_IMAGE})."
     else
-      warn "No matching BORIX .tar/.tar.gz asset found in release ${RESOLVED_TAG:-unknown} (expected filename containing 'borix')."
+      BORIX_ASSET="$(find_matching_asset "$RELEASE_JSON" "borix" "$ARCH" || true)"
+      if [ -n "$BORIX_ASSET" ]; then
+        dl_rc=0
+        download_and_load_asset "$BORIX_ASSET" "$BORIX_IMAGE" "BORIX app image" || dl_rc=$?
+        if [ "$dl_rc" -eq 0 ]; then
+          BORIX_IMAGE="$LAST_LOADED_IMAGE"
+          state_set BORIX_IMAGE "$BORIX_IMAGE"
+          [ -n "$RESOLVED_TAG" ] && state_set BORIX_VERSION "$RESOLVED_TAG"
+          state_set STEP_BORIX_IMAGE "done"
+          success "Loaded BORIX image: ${BORIX_IMAGE}"
+        elif [ "$dl_rc" -ne 2 ]; then
+          exit 1
+        fi
+      else
+        warn "No matching BORIX .tar/.tar.gz asset found in release ${RESOLVED_TAG:-unknown} (expected filename containing 'borix')."
+      fi
     fi
 
-    SOLOIST_ASSET="$(find_matching_asset "$RELEASE_JSON" "soloist" "$ARCH" || true)"
-    if [ -n "$SOLOIST_ASSET" ]; then
-      BORIX_SOLOIST_IMAGE="$(download_and_load_asset "$SOLOIST_ASSET" "$BORIX_SOLOIST_IMAGE" "BORIX Soloist image")"
-      success "Loaded Soloist image: ${BORIX_SOLOIST_IMAGE}"
+    if [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_SOLOIST_IMAGE)" = "done" ] && run_docker image inspect "$BORIX_SOLOIST_IMAGE" >/dev/null 2>&1; then
+      skip "Soloist image already loaded in previous run (${BORIX_SOLOIST_IMAGE})."
     else
-      warn "No matching Soloist .tar/.tar.gz asset found in release ${RESOLVED_TAG:-unknown} (expected filename containing 'soloist')."
+      SOLOIST_ASSET="$(find_matching_asset "$RELEASE_JSON" "soloist" "$ARCH" || true)"
+      if [ -n "$SOLOIST_ASSET" ]; then
+        dl_rc=0
+        download_and_load_asset "$SOLOIST_ASSET" "$BORIX_SOLOIST_IMAGE" "BORIX Soloist image" || dl_rc=$?
+        if [ "$dl_rc" -eq 0 ]; then
+          BORIX_SOLOIST_IMAGE="$LAST_LOADED_IMAGE"
+          state_set BORIX_SOLOIST_IMAGE "$BORIX_SOLOIST_IMAGE"
+          state_set STEP_SOLOIST_IMAGE "done"
+          success "Loaded Soloist image: ${BORIX_SOLOIST_IMAGE}"
+        elif [ "$dl_rc" -ne 2 ]; then
+          exit 1
+        fi
+      else
+        warn "No matching Soloist .tar/.tar.gz asset found in release ${RESOLVED_TAG:-unknown} (expected filename containing 'soloist')."
+      fi
     fi
 
     if [ -n "$RESOLVED_TAG" ]; then
@@ -704,13 +1088,6 @@ else
       info "Pulling latest Caddy Cloudflare image..."
       run_docker pull ghcr.io/caddybuilds/caddy-cloudflare:alpine || warn "Could not pull latest Caddy image; keeping current cached image."
     fi
-  else
-    warn "Could not fetch release '${RELEASE_TAG}' from https://github.com/${GITHUB_REPO}/releases."
-    if [ "$UPDATE_MODE" = "true" ]; then
-      err "Update aborted because release metadata could not be downloaded."
-      exit 1
-    fi
-    warn "Verify that a published release exists, or load images manually with: docker load -i <file>.tar.gz"
   fi
 fi
 
@@ -1005,9 +1382,19 @@ if [ "$HAS_BORIX_IMG" = "true" ]; then
     SERVICES_TO_START+=(borix-caddy)
   fi
 
-  info "Starting containers: ${SERVICES_TO_START[*]}..."
-  run_docker "${COMPOSE_ARGS[@]}" up -d --remove-orphans "${SERVICES_TO_START[@]}"
-  STARTED_SERVICES=("${SERVICES_TO_START[@]}")
+  while true; do
+    info "Starting containers: ${SERVICES_TO_START[*]}..."
+    if run_docker "${COMPOSE_ARGS[@]}" up -d --remove-orphans "${SERVICES_TO_START[@]}"; then
+      STARTED_SERVICES=("${SERVICES_TO_START[@]}")
+      break
+    fi
+    err "Failed to start BORIX containers with docker compose."
+    action="$(prompt_retry_action "Container startup failed" "false")"
+    if [ "$action" = "retry" ]; then
+      continue
+    fi
+    exit 1
+  done
 
   # Wait briefly for BORIX health check
   info "Waiting for BORIX to respond on http://127.0.0.1:${PORT}/api/health ..."
@@ -1045,6 +1432,15 @@ if [ "$UPDATE_MODE" = "true" ] && [ "$HEALTHY" = "true" ]; then
     success "Old unused BORIX Docker images pruned."
   else
     info "Kept previous Docker images for rollback (prune later anytime with: docker image prune -f)."
+  fi
+fi
+
+# Auto-delete temporary setup checkpoint file once installation succeeds
+if [ "$UPDATE_MODE" != "true" ]; then
+  trap - ERR INT TERM
+  if [ -f "$STATE_FILE" ]; then
+    state_clear
+    info "Removed temporary setup checkpoint (${STATE_FILE})."
   fi
 fi
 
