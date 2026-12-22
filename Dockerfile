@@ -1,54 +1,16 @@
 # syntax=docker/dockerfile:1
 # Multi-stage Dockerfile for BORIX (supports linux/arm/v7, linux/arm64, linux/amd64)
-# Optimized for Raspberry Pi 3B+, 4, 5, and Zero 2W (low-RAM & fast incremental rebuilds)
+# Strictly sequential stages + capped Node heap so low-RAM Raspberry Pis never OOM during build.
 
 # ------------------------------------------------------------------------------
-# Stage 1: Frontend Build (cached unless package.json or frontend source changes)
+# Stage 1: Base Runtime OS (built first & cached; prevents apt + npm RAM overlap)
 # ------------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS builder
-
-WORKDIR /app
-
-COPY package.json package-lock.json* ./
-RUN --mount=type=cache,target=/root/.npm \
-    if [ -f package-lock.json ]; then \
-      npm ci --no-audit --no-fund; \
-    else \
-      npm install --no-audit --no-fund; \
-    fi
-
-# Copy only frontend build inputs so server/docs/compose edits never bust Vite cache
-COPY index.html vite.config.ts tsconfig.json ./
-COPY public ./public
-COPY src ./src
-
-ENV NODE_OPTIONS="--max-old-space-size=1024"
-RUN npm run build
-
-# ------------------------------------------------------------------------------
-# Stage 2: Minimal Backend Runtime Dependencies (only 6 small server packages)
-# ------------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS prod-deps
-
-WORKDIR /app
-
-COPY package.json package-lock.json* ./
-RUN --mount=type=cache,target=/root/.npm \
-    if [ -f package-lock.json ]; then \
-      npm ci --omit=dev --no-audit --no-fund; \
-    else \
-      npm install --omit=dev --no-audit --no-fund; \
-    fi
-
-# ------------------------------------------------------------------------------
-# Stage 3: Lean Production Runtime
-# ------------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-bookworm-slim AS base
 
 RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=apt-cache-bookworm,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-bookworm,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
       mpv \
       alsa-utils \
@@ -56,14 +18,44 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       pulseaudio-utils \
       ca-certificates
 
+# ------------------------------------------------------------------------------
+# Stage 2: Frontend Build + Prune to Production Dependencies (runs after Stage 1)
+# ------------------------------------------------------------------------------
+FROM base AS builder
+
+WORKDIR /app
+
+ENV NODE_OPTIONS="--max-old-space-size=512"
+ENV npm_config_maxsockets=2
+
+COPY package.json package-lock.json* ./
+RUN --mount=type=cache,id=npm-cache-borix,target=/root/.npm \
+    if [ -f package-lock.json ]; then \
+      npm ci --no-audit --no-fund --prefer-offline; \
+    else \
+      npm install --no-audit --no-fund --prefer-offline; \
+    fi
+
+# Copy only frontend build inputs so server/docs/compose edits never bust Vite cache
+COPY index.html vite.config.ts tsconfig.json ./
+COPY public ./public
+COPY src ./src
+
+RUN npm run build && npm prune --omit=dev
+
+# ------------------------------------------------------------------------------
+# Stage 3: Lean Production Runtime (reuses cached base + pruned node_modules)
+# ------------------------------------------------------------------------------
+FROM base AS runtime
+
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV BORIX_DATA_DIR=/app/data
 
-COPY --from=prod-deps /app/package.json ./package.json
-COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY server.ts ./server.ts
 COPY server ./server

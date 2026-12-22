@@ -54,6 +54,7 @@ interface TunerViewProps {
   onQualityChange: (quality: StreamQuality) => void;
   canAccessBackOffice: boolean;
   onOpenBackOffice: () => void;
+  onOpenBackOfficeSpotify: () => void;
   onOpenSpotify: () => void;
   lockScreenEnabled: boolean;
   lockScreenSupported: boolean;
@@ -82,6 +83,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
   onQualityChange,
   canAccessBackOffice,
   onOpenBackOffice,
+  onOpenBackOfficeSpotify,
   onOpenSpotify,
   lockScreenEnabled,
   lockScreenSupported,
@@ -94,7 +96,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
   const [failedThumbs, setFailedThumbs] = useState<Record<string, true>>({});
   const [playlistLaunchingUri, setPlaylistLaunchingUri] = useState<string | null>(null);
 
-  // Collapsible Master Volume revealing compact slider + live Queue (Up Next / Previous)
+  // Collapsible Master Volume revealing compact slider + live Spotify Queue (Spotify only)
   const [volumeCollapsed, setVolumeCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('borix_volume_collapsed') === 'true';
@@ -102,7 +104,6 @@ export const TunerView: React.FC<TunerViewProps> = ({
       return false;
     }
   });
-  const [queueTab, setQueueTab] = useState<'up_next' | 'previous'>('up_next');
   const [refreshingQueue, setRefreshingQueue] = useState(false);
 
   const toggleVolumeCollapsed = () => {
@@ -239,6 +240,18 @@ export const TunerView: React.FC<TunerViewProps> = ({
 
   const queueItems: QueueTrack[] = state.queue || [];
   const historyItems: QueueTrack[] = state.history || [];
+  const prevTrack: QueueTrack | null = historyItems[0] ?? null;
+  const nextTrack: QueueTrack | null = queueItems[0] ?? null;
+  const showTrackContextStrip = state.source !== 'idle';
+  const showSpotifyQueue = isSpotify && volumeCollapsed;
+
+  const upNextEmptyLabel = isSpotify
+    ? !spotifyOAuth.connected
+      ? 'Connect Spotify in Back-Office for Up Next'
+      : state.queueSourceNote || 'No upcoming track in Spotify queue'
+    : activeStation?.rpChannel === null || activeStation?.rpChannel === undefined
+      ? 'Not reported by this stream'
+      : state.queueSourceNote || 'No upcoming track reported yet';
 
   const handlePrimaryPlayToggle = () => {
     if (isPlaying) {
@@ -269,8 +282,6 @@ export const TunerView: React.FC<TunerViewProps> = ({
       setRefreshingQueue(false);
     }
   };
-
-  const activeQueueList = queueTab === 'up_next' ? queueItems : historyItems;
 
   return (
     <div className="space-y-6">
@@ -383,6 +394,94 @@ export const TunerView: React.FC<TunerViewProps> = ({
             />
           </div>
         </div>
+
+        {/* Single-Track Previous & Up Next Context Strip (Both Radio & Spotify) */}
+        {showTrackContextStrip && (
+          <div
+            aria-label="Previous and Up Next tracks"
+            className="pt-4 border-t border-[#EAE4D8] dark:border-[#2A2520] grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-0"
+          >
+            {/* Left Slot: Previous Track (1 track max) */}
+            <div className="sm:pr-5 min-w-0 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-md overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
+                {prevTrack?.coverUrl && !failedThumbs[prevTrack.coverUrl] ? (
+                  <img
+                    src={prevTrack.coverUrl}
+                    alt={prevTrack.title}
+                    referrerPolicy="no-referrer"
+                    onError={() => markThumbFailed(prevTrack.coverUrl!)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Disc3 className="w-4 h-4 text-[#8A8074] dark:text-[#786F64]" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-[10px] font-mono uppercase tracking-[0.12em] text-[#7A7165] dark:text-[#8E8477]">
+                  Previous
+                </div>
+                {prevTrack ? (
+                  <>
+                    <p className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F1EA] truncate">
+                      {prevTrack.title}
+                    </p>
+                    <p className="text-[11px] text-[#6B6257] dark:text-[#A1978A] truncate">
+                      {prevTrack.artist}
+                      {prevTrack.album ? ` · ${prevTrack.album}` : ''}
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-xs text-[#7A7165] dark:text-[#8E8477] truncate">
+                    No previous track yet
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Right Slot: Up Next Track (1 track max) */}
+            <div className="pt-4 sm:pt-0 sm:pl-5 border-t sm:border-t-0 sm:border-l border-[#EAE4D8] dark:border-[#2A2520] min-w-0 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-md overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
+                {nextTrack?.coverUrl && !failedThumbs[nextTrack.coverUrl] ? (
+                  <img
+                    src={nextTrack.coverUrl}
+                    alt={nextTrack.title}
+                    referrerPolicy="no-referrer"
+                    onError={() => markThumbFailed(nextTrack.coverUrl!)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Disc3 className="w-4 h-4 text-[#8A8074] dark:text-[#786F64]" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div
+                  className={`text-[10px] font-mono uppercase tracking-[0.12em] ${
+                    nextTrack
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-[#7A7165] dark:text-[#8E8477]'
+                  }`}
+                >
+                  Up Next
+                </div>
+                {nextTrack ? (
+                  <>
+                    <p className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F1EA] truncate">
+                      {nextTrack.title}
+                    </p>
+                    <p className="text-[11px] text-[#6B6257] dark:text-[#A1978A] truncate">
+                      {nextTrack.artist}
+                      {nextTrack.album ? ` · ${nextTrack.album}` : ''}
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-xs text-[#7A7165] dark:text-[#8E8477] truncate">
+                    {upNextEmptyLabel}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Bottom Head-Unit Transport & Quality Bar */}
         <div className="pt-5 border-t border-[#EAE4D8] dark:border-[#2A2520] flex flex-wrap items-center justify-between gap-4">
@@ -816,47 +915,49 @@ export const TunerView: React.FC<TunerViewProps> = ({
           )}
         </section>
 
-        {/* Right 5 Columns: Collapsible Master Volume + Live Queue (Up Next & Previous) */}
+        {/* Right 5 Columns: Master Volume (Spotify-Only Collapsible Queue) */}
         <section
-          aria-label="Master Volume and Playback Queue"
+          aria-label={isSpotify ? 'Master Volume and Spotify Queue' : 'Master Volume'}
           className="lg:col-span-5 rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 flex flex-col justify-between"
         >
-          {/* Card Header with Collapse/Expand Button */}
+          {/* Card Header — Queue toggle appears only during Spotify playback */}
           <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#EAE4D8] dark:border-[#2A2520]">
             <div className="min-w-0">
               <h2 className="font-display text-lg font-bold text-[#1C1917] dark:text-[#F5F1EA]">
                 Master Volume
               </h2>
-              {!volumeCollapsed && (
+              {!showSpotifyQueue && (
                 <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
                   Drag dial, scroll wheel, or use fine steps
                 </p>
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={toggleVolumeCollapsed}
-              aria-expanded={!volumeCollapsed}
-              className="h-8 px-2.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-            >
-              {volumeCollapsed ? (
-                <>
-                  <ChevronDown className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                  <span>Show Dial</span>
-                </>
-              ) : (
-                <>
-                  <ChevronUp className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                  <span>
-                    Queue{queueItems.length > 0 ? ` (${queueItems.length})` : ''}
-                  </span>
-                </>
-              )}
-            </button>
+            {isSpotify && (
+              <button
+                type="button"
+                onClick={toggleVolumeCollapsed}
+                aria-expanded={!showSpotifyQueue}
+                className="h-8 px-2.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              >
+                {showSpotifyQueue ? (
+                  <>
+                    <ChevronDown className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                    <span>Show Dial</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                    <span>
+                      Queue{queueItems.length > 0 ? ` (${queueItems.length})` : ''}
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
-          {!volumeCollapsed ? (
+          {!showSpotifyQueue ? (
             <>
               {/* Expanded Rotary Dial View */}
               <div className="py-6 flex items-center justify-center">
@@ -888,7 +989,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
               </div>
             </>
           ) : (
-            /* Collapsed View: Compact Volume Slider + Queue (Up Next & Previous) Underneath */
+            /* Collapsed View (Spotify Only): Compact Volume Slider + Spotify Queue Underneath */
             <div className="flex-1 flex flex-col pt-4 space-y-5">
               {/* Compact Volume Slider */}
               <div className="space-y-2">
@@ -930,79 +1031,56 @@ export const TunerView: React.FC<TunerViewProps> = ({
                 </div>
               </div>
 
-              {/* Queue (Up Next & Previous) Underneath */}
+              {/* Spotify Queue Underneath */}
               <div className="flex-1 flex flex-col pt-4 border-t border-[#EAE4D8] dark:border-[#2A2520] space-y-3 min-h-[260px]">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F1ECE2] dark:bg-[#141210] border border-[#E3DDD2] dark:border-[#2C2722]">
-                    <button
-                      type="button"
-                      onClick={() => setQueueTab('up_next')}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                        queueTab === 'up_next'
-                          ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
-                          : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
-                      }`}
-                    >
-                      Up Next ({queueItems.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setQueueTab('previous')}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                        queueTab === 'previous'
-                          ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
-                          : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
-                      }`}
-                    >
-                      Previous ({historyItems.length})
-                    </button>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h3 className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F1EA] whitespace-nowrap">
+                      Spotify Queue
+                    </h3>
+                    <span className="text-[11px] font-mono tabular-nums text-[#6B6257] dark:text-[#A1978A] truncate">
+                      · {queueItems.length} upcoming
+                    </span>
                   </div>
 
-                  {isSpotify && (
-                    <button
-                      type="button"
-                      onClick={() => void handleManualQueueRefresh()}
-                      disabled={refreshingQueue}
-                      aria-label="Refresh Spotify queue"
-                      className="w-8 h-8 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] flex items-center justify-center text-[#5E564C] dark:text-[#A89F92] hover:text-[#1C1917] dark:hover:text-[#F5F1EA] cursor-pointer"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${refreshingQueue ? 'animate-spin' : ''}`}
-                      />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleManualQueueRefresh()}
+                    disabled={refreshingQueue}
+                    aria-label="Refresh Spotify queue"
+                    className="w-8 h-8 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] flex items-center justify-center text-[#5E564C] dark:text-[#A89F92] hover:text-[#1C1917] dark:hover:text-[#F5F1EA] cursor-pointer shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${refreshingQueue ? 'animate-spin' : ''}`}
+                    />
+                  </button>
                 </div>
 
-                {activeQueueList.length === 0 ? (
+                {queueItems.length === 0 ? (
                   <div className="flex-1 flex flex-col items-center justify-center text-center py-6 px-3 space-y-2">
                     <ListMusic className="w-6 h-6 text-[#8A8074] dark:text-[#786F64]" />
                     <p className="text-xs text-[#6B6257] dark:text-[#A1978A] leading-relaxed max-w-xs">
-                      {state.source === 'idle'
-                        ? 'Play a Radio Paradise channel or Spotify playlist to view Up Next and Previous tracks.'
-                        : queueTab === 'up_next'
-                          ? state.queueSourceNote ||
-                            (isSpotify && !spotifyOAuth.connected
-                              ? 'Connect your Spotify account on the Spotify tab to load the live Up Next queue.'
-                              : 'No upcoming tracks reported for this stream.')
-                          : 'Previously played tracks will appear here as songs change.'}
+                      {!spotifyOAuth.connected
+                        ? 'Connect your Spotify account in Back-Office → Spotify to load the live Spotify queue.'
+                        : state.queueSourceNote || 'No upcoming tracks in the Spotify queue right now.'}
                     </p>
-                    {isSpotify && !spotifyOAuth.connected && queueTab === 'up_next' && (
+                    {!spotifyOAuth.connected && canAccessBackOffice && (
                       <button
                         type="button"
-                        onClick={onOpenSpotify}
+                        onClick={onOpenBackOfficeSpotify}
                         className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
                       >
-                        Connect Spotify Account
+                        Open Back-Office → Spotify
                       </button>
                     )}
                   </div>
                 ) : (
                   <div className="divide-y divide-[#EAE4D8] dark:divide-[#28231E] max-h-[300px] overflow-y-auto pr-1">
-                    {activeQueueList.map((item, idx) => {
+                    {queueItems.map((item, idx) => {
                       const showCover = Boolean(item.coverUrl && !failedThumbs[item.coverUrl]);
                       return (
                         <div
-                          key={`${queueTab}-${item.id}-${idx}`}
+                          key={`spotify-queue-${item.id}-${idx}`}
                           className="py-2.5 flex items-center gap-3"
                         >
                           <span className="w-5 shrink-0 font-mono tabular-nums text-[11px] text-[#847A6E] dark:text-[#7B7267]">
@@ -1036,7 +1114,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
                   </div>
                 )}
 
-                {state.queueSourceNote && activeQueueList.length > 0 && (
+                {state.queueSourceNote && queueItems.length > 0 && (
                   <p className="text-[11px] font-mono text-[#7A7165] dark:text-[#8E8477] pt-1">
                     {state.queueSourceNote}
                   </p>

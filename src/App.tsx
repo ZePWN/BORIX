@@ -682,7 +682,14 @@ export default function App() {
                 onToggleMute={handleToggleMute}
                 onQualityChange={handleQualityChange}
                 canAccessBackOffice={canAccessBackOffice}
-                onOpenBackOffice={() => setActiveTab('backoffice')}
+                onOpenBackOffice={() => {
+                  setBackOfficeTab('stations');
+                  setActiveTab('backoffice');
+                }}
+                onOpenBackOfficeSpotify={() => {
+                  setBackOfficeTab('spotify');
+                  setActiveTab('backoffice');
+                }}
                 onOpenSpotify={() => setActiveTab('spotify')}
                 lockScreenEnabled={lockScreenEnabled}
                 lockScreenSupported={lockScreenSupported}
