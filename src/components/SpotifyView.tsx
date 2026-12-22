@@ -1,16 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Disc3,
-  Link2,
   ListMusic,
-  LogOut,
   Pause,
   Play,
   Radio,
   RefreshCw,
   Search,
+  Settings,
   Speaker,
   Square,
+  Star,
 } from 'lucide-react';
 import type {
   AudioSettings,
@@ -31,7 +31,10 @@ interface SpotifyViewProps {
   spotifyOAuth: SpotifyOAuthStatus;
   spotifyPlaylists: SpotifyPlaylistPreset[];
   sessionToken: string | null;
-  onSpotifyOAuthChanged: (next: SpotifyOAuthStatus) => void;
+  isAdmin: boolean;
+  canAccessBackOffice: boolean;
+  onOpenBackOfficeSpotify: () => void;
+  onSpotifyPlaylistsUpdated: (next: SpotifyPlaylistPreset[]) => void;
   onPlaybackUpdated: (next: PlaybackState) => void;
   onSimulateSpotify: (action: 'connect' | 'pause' | 'disconnect') => void;
   onReturnToRadio: () => void;
@@ -45,23 +48,22 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
   spotifyOAuth,
   spotifyPlaylists,
   sessionToken,
-  onSpotifyOAuthChanged,
+  isAdmin,
+  canAccessBackOffice,
+  onOpenBackOfficeSpotify,
+  onSpotifyPlaylistsUpdated,
   onPlaybackUpdated,
   onSimulateSpotify,
   onReturnToRadio,
   onNotify,
 }) => {
-  const [connecting, setConnecting] = useState(false);
-  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
   const [userPlaylists, setUserPlaylists] = useState<SpotifyWebPlaylist[]>([]);
   const [loadingPlaylists, setLoadingPlaylists] = useState(false);
   const [playlistSearch, setPlaylistSearch] = useState('');
-  const [directUri, setDirectUri] = useState('');
-  const [directBusy, setDirectBusy] = useState(false);
+  const [playBusy, setPlayBusy] = useState(false);
   const [playError, setPlayError] = useState<string | null>(null);
-
-  const popupRef = useRef<Window | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
+  const [togglingFavUri, setTogglingFavUri] = useState<string | null>(null);
 
   const isSpotifyActive = state.source === 'spotify';
   const isPlaying = isSpotifyActive && state.status === 'playing';
@@ -74,116 +76,31 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
         ? settings.customAlsaDevice
         : 'Raspberry Pi 3.5mm Aux / Headphone Jack';
 
-  const stopPolling = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  }, []);
-
   const loadUserPlaylists = useCallback(async () => {
     setLoadingPlaylists(true);
+    setLibraryError(null);
     try {
       const res = await borixApi.getUserSpotifyPlaylists(sessionToken);
       setUserPlaylists(res.playlists);
     } catch (err) {
-      setOauthError(err instanceof Error ? err.message : 'Unable to fetch Spotify playlists.');
+      setLibraryError(err instanceof Error ? err.message : 'Unable to fetch Spotify playlists.');
     } finally {
       setLoadingPlaylists(false);
     }
   }, [sessionToken]);
-
-  const refreshOAuthStatus = useCallback(async () => {
-    try {
-      const next = await borixApi.getSpotifyOAuthStatus(sessionToken);
-      onSpotifyOAuthChanged(next);
-      if (next.connected) {
-        void loadUserPlaylists();
-      } else {
-        setUserPlaylists([]);
-      }
-    } catch {
-      // Ignore transient status errors
-    }
-  }, [loadUserPlaylists, onSpotifyOAuthChanged, sessionToken]);
 
   useEffect(() => {
     if (spotifyOAuth.connected) {
       void loadUserPlaylists();
     } else {
       setUserPlaylists([]);
+      setLibraryError(null);
     }
   }, [spotifyOAuth.connected, loadUserPlaylists]);
 
-  // Strict same-origin popup OAuth postMessage listener
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
-
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        stopPolling();
-        popupRef.current = null;
-        setConnecting(false);
-        setOauthError(null);
-        void refreshOAuthStatus();
-        onNotify('Spotify account connected. Your playlists are ready.');
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        stopPolling();
-        popupRef.current = null;
-        setConnecting(false);
-        setOauthError(event.data.error || 'Spotify authorization failed.');
-      }
-    };
-
-    window.addEventListener('message', handleMessage);
-    return () => {
-      window.removeEventListener('message', handleMessage);
-      stopPolling();
-    };
-  }, [onNotify, refreshOAuthStatus, stopPolling]);
-
-  const handleConnectSpotify = async () => {
-    setOauthError(null);
-    setConnecting(true);
-    try {
-      const { url } = await borixApi.getSpotifyOAuthUrl(sessionToken);
-      const popup = window.open(url, 'borix_spotify_oauth', 'width=600,height=720');
-      if (!popup) {
-        setConnecting(false);
-        setOauthError('Please allow popups for this site to connect your Spotify account.');
-        return;
-      }
-
-      popupRef.current = popup;
-      stopPolling();
-      pollTimerRef.current = window.setInterval(async () => {
-        if (!popup.closed) return;
-        stopPolling();
-        popupRef.current = null;
-        setConnecting(false);
-        await refreshOAuthStatus();
-      }, 500);
-    } catch (err) {
-      setConnecting(false);
-      setOauthError(err instanceof Error ? err.message : 'Unable to start Spotify sign-in.');
-    }
-  };
-
-  const handleDisconnectSpotify = async () => {
-    try {
-      const res = await borixApi.logoutSpotifyOAuth(sessionToken);
-      onSpotifyOAuthChanged(res.spotifyOAuth);
-      setUserPlaylists([]);
-      onNotify('Disconnected Spotify account.');
-    } catch (err) {
-      setOauthError(err instanceof Error ? err.message : 'Could not disconnect Spotify.');
-    }
-  };
-
   const handlePlayPlaylist = async (payload: { uri: string; name?: string; coverUrl?: string }) => {
     setPlayError(null);
-    setDirectBusy(true);
+    setPlayBusy(true);
     try {
       const res = await borixApi.playSpotifyPlaylist(payload, sessionToken);
       onPlaybackUpdated(res.state);
@@ -195,15 +112,37 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
     } catch (err) {
       setPlayError(err instanceof Error ? err.message : 'Could not start playlist playback.');
     } finally {
-      setDirectBusy(false);
+      setPlayBusy(false);
     }
   };
 
-  const handleDirectUriSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!directUri.trim()) return;
-    await handlePlayPlaylist({ uri: directUri.trim(), name: 'Spotify Playlist' });
-    setDirectUri('');
+  const favoritedUriSet = useMemo(
+    () => new Set(spotifyPlaylists.filter((p) => p.favorite).map((p) => p.uri)),
+    [spotifyPlaylists]
+  );
+
+  const handleToggleFavorite = async (payload: {
+    uri: string;
+    name: string;
+    description?: string;
+    coverUrl?: string;
+    source?: 'backoffice' | 'spotify_library';
+  }) => {
+    if (!isAdmin) return;
+    setTogglingFavUri(payload.uri);
+    try {
+      const res = await borixApi.toggleSpotifyFavorite(payload, sessionToken);
+      onSpotifyPlaylistsUpdated(res.spotifyPlaylists);
+      onNotify(
+        res.favorited
+          ? `Added "${payload.name}" to Tuner Favorites.`
+          : `Removed "${payload.name}" from Tuner Favorites.`
+      );
+    } catch (err) {
+      setPlayError(err instanceof Error ? err.message : 'Could not update Favorites.');
+    } finally {
+      setTogglingFavUri(null);
+    }
   };
 
   const filteredUserPlaylists = useMemo(() => {
@@ -253,47 +192,26 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                {spotifyOAuth.connected ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleDisconnectSpotify()}
-                    className="px-4 py-2.5 rounded-lg border border-white/25 bg-black/40 hover:bg-black/60 text-[#F7F3EC] text-xs font-medium whitespace-nowrap flex items-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Disconnect {spotifyOAuth.displayName || 'Spotify'}</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleConnectSpotify()}
-                    disabled={connecting}
-                    className="px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#141210] font-semibold text-xs whitespace-nowrap flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
-                  >
-                    <ListMusic className="w-4 h-4" />
-                    <span>{connecting ? 'Connecting...' : 'Connect Spotify Account'}</span>
-                  </button>
-                )}
-
-                {isSpotifyActive && (
+              {isSpotifyActive && (
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                   <button
                     type="button"
                     onClick={onReturnToRadio}
-                    className="px-4 py-2.5 rounded-lg border border-white/25 bg-black/40 hover:bg-black/60 text-[#F7F3EC] font-medium text-xs whitespace-nowrap flex items-center gap-2 transition-colors cursor-pointer"
+                    className="px-4 py-2.5 rounded-lg border border-white/25 bg-black/40 hover:bg-black/60 text-[#F7F3EC] font-medium text-xs whitespace-nowrap shrink-0 flex items-center gap-2 transition-colors cursor-pointer"
                   >
                     <Radio className="w-4 h-4" />
                     <span>Back to Radio</span>
                   </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
       </section>
 
-      {oauthError && (
+      {libraryError && (
         <div className="rounded-xl border border-red-600/35 bg-red-50 dark:bg-red-950/25 px-5 py-3.5 text-xs font-medium text-red-800 dark:text-red-300">
-          {oauthError}
+          {libraryError}
         </div>
       )}
 
@@ -305,51 +223,19 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
       {/* Main 2-Column Spotify Playlists & Soloist Deck */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left 7 Cols: Spotify Playlists (Your Account + Curated House Playlists + Direct Link) */}
+        {/* Left 7 Cols: Saved & Pinned Playlists + Your Spotify Playlists */}
         <div className="lg:col-span-7 space-y-6">
-          {/* Play Any Playlist Link Directly via Soloist */}
-          <section className="rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-4">
-            <div className="flex items-center gap-2.5">
-              <Link2 className="w-4 h-4 text-amber-700 dark:text-amber-400" />
-              <div>
-                <h2 className="font-display text-base font-bold text-[#1C1917] dark:text-[#F5F1EA]">
-                  Play a Spotify Playlist on Pi Aux
-                </h2>
-                <p className="text-xs text-[#6B6257] dark:text-[#A1978A]">
-                  Paste any Spotify playlist link or URI to launch directly on Spotify Soloist
-                </p>
-              </div>
-            </div>
-
-            <form onSubmit={handleDirectUriSubmit} className="flex flex-col sm:flex-row gap-2.5">
-              <input
-                type="text"
-                value={directUri}
-                onChange={(e) => setDirectUri(e.target.value)}
-                placeholder="https://open.spotify.com/playlist/... or spotify:playlist:..."
-                aria-label="Spotify playlist URL or URI"
-                className="flex-1 h-10 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] font-mono text-xs text-[#1C1917] dark:text-[#F5F1EA] placeholder:text-[#887F73] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
-              />
-              <button
-                type="submit"
-                disabled={directBusy || !directUri.trim()}
-                className="h-10 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" />
-                <span>Play on BORIX</span>
-              </button>
-            </form>
-          </section>
-
-          {/* House Curated Playlist Presets (configured in Back-Office) */}
+          {/* Saved & Pinned Playlists */}
           {spotifyPlaylists.length > 0 && (
             <section className="rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-4">
               <div className="pb-3 border-b border-[#EAE4D8] dark:border-[#2A2520]">
                 <h2 className="font-display text-lg font-bold text-[#1C1917] dark:text-[#F5F1EA]">
-                  Pinned House Playlists ({spotifyPlaylists.length})
+                  Saved &amp; Pinned Playlists ({spotifyPlaylists.length})
                 </h2>
                 <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
-                  One-tap Spotify playlists routed to your Raspberry Pi aux output via Soloist
+                  {isAdmin
+                    ? 'Star any playlist to show it in Tuner Favorites (plays shuffled by default)'
+                    : 'Curated playlists ready to play on BORIX'}
                 </p>
               </div>
 
@@ -359,29 +245,77 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
                     key={preset.id}
                     className="py-3.5 flex items-center justify-between gap-4"
                   >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-sm text-[#1C1917] dark:text-[#F5F1EA] truncate">
-                        {preset.name}
-                      </p>
-                      <p className="text-xs text-[#6B6257] dark:text-[#A1978A] truncate mt-0.5">
-                        {preset.description || preset.uri}
-                      </p>
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-11 h-11 rounded-md overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
+                        {preset.coverUrl ? (
+                          <img
+                            src={preset.coverUrl}
+                            alt={preset.name}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <ListMusic className="w-4 h-4 text-[#8A8074]" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-semibold text-sm text-[#1C1917] dark:text-[#F5F1EA] truncate">
+                          {preset.name}
+                        </p>
+                        <p className="text-xs text-[#6B6257] dark:text-[#A1978A] truncate mt-0.5">
+                          {preset.description || preset.uri}
+                        </p>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={directBusy}
-                      onClick={() =>
-                        void handlePlayPlaylist({
-                          uri: preset.uri,
-                          name: preset.name,
-                          coverUrl: preset.coverUrl,
-                        })
-                      }
-                      className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Play className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                      <span>Play</span>
-                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={togglingFavUri === preset.uri}
+                          onClick={() =>
+                            void handleToggleFavorite({
+                              uri: preset.uri,
+                              name: preset.name,
+                              description: preset.description,
+                              coverUrl: preset.coverUrl,
+                              source: preset.source || 'backoffice',
+                            })
+                          }
+                          aria-label={
+                            preset.favorite
+                              ? `Remove ${preset.name} from Tuner Favorites`
+                              : `Add ${preset.name} to Tuner Favorites`
+                          }
+                          aria-pressed={preset.favorite}
+                          className="w-9 h-9 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 flex items-center justify-center text-[#5E564C] dark:text-[#A89F92] cursor-pointer"
+                        >
+                          <Star
+                            className={`w-4 h-4 ${
+                              preset.favorite
+                                ? 'text-amber-600 dark:text-amber-400 fill-amber-600 dark:fill-amber-400'
+                                : ''
+                            }`}
+                          />
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={playBusy}
+                        onClick={() =>
+                          void handlePlayPlaylist({
+                            uri: preset.uri,
+                            name: preset.name,
+                            coverUrl: preset.coverUrl,
+                          })
+                        }
+                        className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                        <span>Play</span>
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -397,8 +331,12 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
                 </h2>
                 <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
                   {spotifyOAuth.connected
-                    ? `Signed in as ${spotifyOAuth.displayName || 'Spotify listener'} · Click any playlist to play`
-                    : 'Connect your Spotify account to browse and play your personal playlists'}
+                    ? isAdmin
+                      ? `Connected permanently as ${spotifyOAuth.displayName || 'Spotify listener'} · Play or star into Tuner Favorites`
+                      : `Connected as ${spotifyOAuth.displayName || 'Spotify listener'} · View only (Admin required to play or star)`
+                    : canAccessBackOffice
+                      ? 'Connect your Spotify account in Back-Office to browse your library here'
+                      : 'Spotify account is managed by an Admin in Back-Office'}
                 </p>
               </div>
 
@@ -432,18 +370,18 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
               <div className="py-8 text-center space-y-3">
                 <ListMusic className="w-7 h-7 mx-auto text-[#8A8074] dark:text-[#786F64]" />
                 <p className="text-sm text-[#5E564C] dark:text-[#A99F91] max-w-md mx-auto">
-                  {spotifyOAuth.configured
-                    ? 'Sign in with Spotify to load your playlists and launch them directly through your Raspberry Pi aux output.'
-                    : 'Configure SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in Settings > Secrets (or your Raspberry Pi .env) to browse your Spotify library here.'}
+                  {canAccessBackOffice
+                    ? 'Connect your Spotify account in Back-Office under Spotify. BORIX encrypts and remembers it across every signed-in device and restart.'
+                    : 'No Spotify account is connected yet. Ask an Admin to link Spotify in Back-Office.'}
                 </p>
-                {spotifyOAuth.configured && (
+                {canAccessBackOffice && (
                   <button
                     type="button"
-                    onClick={() => void handleConnectSpotify()}
-                    disabled={connecting}
-                    className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold cursor-pointer"
+                    onClick={onOpenBackOfficeSpotify}
+                    className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
                   >
-                    {connecting ? 'Connecting...' : 'Connect Spotify'}
+                    <Settings className="w-3.5 h-3.5" />
+                    <span>Open Back-Office</span>
                   </button>
                 )}
               </div>
@@ -456,52 +394,90 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
                 No playlists found.
               </div>
             ) : (
-              <div className="divide-y divide-[#EAE4D8] dark:divide-[#28231E] max-h-[420px] overflow-y-auto pr-1">
-                {filteredUserPlaylists.map((playlist) => (
-                  <div
-                    key={playlist.id}
-                    className="py-3 flex items-center justify-between gap-3.5"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-11 h-11 rounded-md overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
-                        {playlist.coverUrl ? (
-                          <img
-                            src={playlist.coverUrl}
-                            alt={playlist.name}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <ListMusic className="w-4 h-4 text-[#8A8074]" />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="font-semibold text-sm text-[#1C1917] dark:text-[#F5F1EA] truncate">
-                          {playlist.name}
-                        </p>
-                        <p className="text-xs text-[#6B6257] dark:text-[#A1978A] truncate">
-                          {playlist.ownerName} · {playlist.trackCount} tracks
-                        </p>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={directBusy}
-                      onClick={() =>
-                        void handlePlayPlaylist({
-                          uri: playlist.uri,
-                          name: playlist.name,
-                          coverUrl: playlist.coverUrl,
-                        })
-                      }
-                      className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              <div className="divide-y divide-[#EAE4D8] dark:divide-[#28231E] max-h-[460px] overflow-y-auto pr-1">
+                {filteredUserPlaylists.map((playlist) => {
+                  const isFav = favoritedUriSet.has(playlist.uri);
+                  return (
+                    <div
+                      key={playlist.id}
+                      className="py-3 flex items-center justify-between gap-3.5"
                     >
-                      <Play className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
-                      <span>Play</span>
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-11 h-11 rounded-md overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
+                          {playlist.coverUrl ? (
+                            <img
+                              src={playlist.coverUrl}
+                              alt={playlist.name}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <ListMusic className="w-4 h-4 text-[#8A8074]" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-semibold text-sm text-[#1C1917] dark:text-[#F5F1EA] truncate">
+                            {playlist.name}
+                          </p>
+                          <p className="text-xs text-[#6B6257] dark:text-[#A1978A] truncate tabular-nums">
+                            {playlist.ownerName} · {playlist.trackCount} tracks
+                          </p>
+                        </div>
+                      </div>
+
+                      {isAdmin && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={togglingFavUri === playlist.uri}
+                            onClick={() =>
+                              void handleToggleFavorite({
+                                uri: playlist.uri,
+                                name: playlist.name,
+                                description:
+                                  playlist.description ||
+                                  `${playlist.ownerName} · ${playlist.trackCount} tracks`,
+                                coverUrl: playlist.coverUrl,
+                                source: 'spotify_library',
+                              })
+                            }
+                            aria-label={
+                              isFav
+                                ? `Remove ${playlist.name} from Tuner Favorites`
+                                : `Star ${playlist.name} into Tuner Favorites`
+                            }
+                            aria-pressed={isFav}
+                            className="w-9 h-9 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 flex items-center justify-center text-[#5E564C] dark:text-[#A89F92] cursor-pointer"
+                          >
+                            <Star
+                              className={`w-4 h-4 ${
+                                isFav
+                                  ? 'text-amber-600 dark:text-amber-400 fill-amber-600 dark:fill-amber-400'
+                                  : ''
+                              }`}
+                            />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={playBusy}
+                            onClick={() =>
+                              void handlePlayPlaylist({
+                                uri: playlist.uri,
+                                name: playlist.name,
+                                coverUrl: playlist.coverUrl,
+                              })
+                            }
+                            className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                            <span>Play</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>
@@ -554,7 +530,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
               <strong className="font-display font-extrabold uppercase tracking-wider text-[#1C1917] dark:text-[#F5F1EA]">
                 {settings.spotifyDeviceName}
               </strong>
-              . Start playlists above or select{' '}
+              . Start a pinned playlist or select{' '}
               <strong className="font-display font-extrabold uppercase tracking-wider text-[#1C1917] dark:text-[#F5F1EA]">
                 {settings.spotifyDeviceName}
               </strong>{' '}
@@ -572,6 +548,14 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
             <div className="flex items-center justify-between gap-2">
               <dt className="text-[#6B6257] dark:text-[#A1978A]">Audio Routing</dt>
               <dd className="font-medium text-[#1C1917] dark:text-[#F5F1EA]">{outputLabel}</dd>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <dt className="text-[#6B6257] dark:text-[#A1978A]">Spotify Account</dt>
+              <dd className="font-medium text-[#1C1917] dark:text-[#F5F1EA]">
+                {spotifyOAuth.connected
+                  ? `Permanent · ${spotifyOAuth.displayName || 'Connected'}`
+                  : 'Not connected'}
+              </dd>
             </div>
             <div className="flex items-center justify-between gap-2">
               <dt className="text-[#6B6257] dark:text-[#A1978A]">Radio Handover</dt>

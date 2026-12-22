@@ -1,0 +1,78 @@
+{
+  "version": 2,
+  "adminPinHash": null,
+  "adminAccount": null,
+  "requirePinForListeners": false,
+  "requireDeviceAuth": false,
+  "userPins": [],
+  "trustedDevices": [],
+  "spotifyAccount": null,
+  "spotifyPlaylists": [],
+  "settings": {
+    "outputMode": "headphone_jack",
+    "customAlsaDevice": "",
+    "spotifyDeviceName": "BORIX",
+    "defaultVolume": 65,
+    "maxVolume": 95,
+    "preferredQuality": "aac",
+    "autoTakeoverSpotify": true
+  },
+  "stations": [
+    {
+      "id": "rp-main",
+      "name": "Radio Paradise — Main Mix",
+      "frequency": "89.1",
+      "streamUrl": "https://stream.radioparadise.com/aac-320",
+      "flacStreamUrl": "https://stream.radioparadise.com/flac",
+      "genre": "Eclectic / Rock / World",
+      "description": "Listener-supported eclectic blend of modern and classic rock, world music, electronica, and thoughtful deep cuts.",
+      "homepageUrl": "https://radioparadise.com/",
+      "rpChannel": 0,
+      "favorite": true,
+      "sortOrder": 0,
+      "createdAt": "2026-12-22T08:50:42.466Z"
+    },
+    {
+      "id": "rp-mellow",
+      "name": "Radio Paradise — Mellow Mix",
+      "frequency": "92.5",
+      "streamUrl": "https://stream.radioparadise.com/mellow-320",
+      "flacStreamUrl": "https://stream.radioparadise.com/mellow-flac",
+      "genre": "Mellow / Acoustic / Ambient",
+      "description": "Warm, laid-back acoustic, folk, jazz, and ambient selections curated for calm evening listening.",
+      "homepageUrl": "https://radioparadise.com/",
+      "rpChannel": 1,
+      "favorite": true,
+      "sortOrder": 1,
+      "createdAt": "2026-12-22T08:50:42.466Z"
+    },
+    {
+      "id": "rp-rock",
+      "name": "Radio Paradise — Rock Mix",
+      "frequency": "96.3",
+      "streamUrl": "https://stream.radioparadise.com/rock-320",
+      "flacStreamUrl": "https://stream.radioparadise.com/rock-flac",
+      "genre": "Classic & Modern Rock",
+      "description": "Heavier guitar-driven tracks spanning indie, classic rock, alternative, blues, and garage anthems.",
+      "homepageUrl": "https://radioparadise.com/",
+      "rpChannel": 2,
+      "favorite": false,
+      "sortOrder": 2,
+      "createdAt": "2026-12-22T08:50:42.466Z"
+    },
+    {
+      "id": "rp-global",
+      "name": "Radio Paradise — Global Mix",
+      "frequency": "101.7",
+      "streamUrl": "https://stream.radioparadise.com/eclectic-320",
+      "flacStreamUrl": "https://stream.radioparadise.com/eclectic-flac",
+      "genre": "Global / World / Roots",
+      "description": "A borderless journey through international grooves, Afrobeat, Latin rhythms, reggae, and global folk.",
+      "homepageUrl": "https://radioparadise.com/",
+      "rpChannel": 3,
+      "favorite": false,
+      "sortOrder": 3,
+      "createdAt": "2026-12-22T08:50:42.466Z"
+    }
+  ]
+}

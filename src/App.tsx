@@ -45,7 +45,12 @@ const INITIAL_STATE: PlaybackState = {
     connected: false,
     deviceName: 'BORIX',
     event: 'idle',
+    shuffle: false,
   },
+  queue: [],
+  history: [],
+  queueSourceNote: null,
+  channelArt: {},
   lastError: null,
   updatedAt: new Date().toISOString(),
 };
@@ -71,6 +76,7 @@ const INITIAL_AUTH: AdminAuthStatus = {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('tuner');
+  const [backOfficeTab, setBackOfficeTab] = useState<'stations' | 'spotify' | 'hardware' | 'security'>('stations');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       const saved = window.localStorage.getItem('borix_theme');
@@ -194,6 +200,9 @@ export default function App() {
           },
           onSoloist: (nextSoloist) => {
             if (mounted) setSoloist(nextSoloist);
+          },
+          onSpotifyOAuth: (nextOAuth) => {
+            if (mounted) setSpotifyOAuth(nextOAuth);
           },
           onDeviceRevoked: (payload) => {
             if (!mounted) return;
@@ -405,6 +414,56 @@ export default function App() {
     }
   };
 
+  const handlePlayFavoriteSpotifyPlaylist = async (
+    playlist: SpotifyPlaylistPreset,
+    options?: { shuffle?: boolean }
+  ) => {
+    try {
+      const res = await borixApi.playSpotifyPlaylist(
+        {
+          uri: playlist.uri,
+          name: playlist.name,
+          coverUrl: playlist.coverUrl,
+          shuffle: options?.shuffle ?? true,
+        },
+        sessionToken
+      );
+      setPlaybackState(res.state);
+      notify(
+        `Playing "${playlist.name}"${options?.shuffle !== false ? ' (Shuffle On)' : ''} via ${
+          res.via === 'soloist' ? 'Spotify Soloist' : 'Spotify Connect'
+        }.`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not start Spotify playlist.');
+    }
+  };
+
+  const handleToggleShuffle = async (enabled: boolean) => {
+    setPlaybackState((prev) => ({
+      ...prev,
+      spotify: { ...prev.spotify, shuffle: enabled },
+    }));
+    try {
+      const res = await borixApi.setSpotifyShuffle(enabled, sessionToken);
+      setPlaybackState(res.state);
+      notify(enabled ? 'Spotify Shuffle turned on.' : 'Spotify Shuffle turned off.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not update shuffle state.');
+    }
+  };
+
+  const handleRefreshSpotifyQueue = useCallback(async () => {
+    try {
+      const res = await borixApi.getSpotifyQueue(sessionToken);
+      if (res.state) {
+        setPlaybackState(res.state);
+      }
+    } catch {
+      // Ignore transient queue fetch errors
+    }
+  }, [sessionToken]);
+
   // Media Session API + Optional Lock Screen Remote silent bridge (disabled for signed-out viewers)
   const { lockScreenEnabled, lockScreenSupported, toggleLockScreenRemote } = useMediaSessionRemote({
     state: playbackState,
@@ -547,7 +606,10 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    if (item.id === 'backoffice') setBackOfficeTab('stations');
+                    setActiveTab(item.id);
+                  }}
                   className={`relative py-5 text-sm font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     active
                       ? 'text-[#1C1917] dark:text-[#F5F1EA]'
@@ -605,17 +667,23 @@ export default function App() {
             {activeTab === 'tuner' && (
               <TunerView
                 stations={stations}
+                spotifyPlaylists={spotifyPlaylists}
+                spotifyOAuth={spotifyOAuth}
                 state={playbackState}
                 settings={settings}
                 browserAudioNeedsGesture={browserAudioNeedsGesture}
                 onUnlockBrowserAudio={handleUnlockBrowserAudio}
                 onSelectStation={handleSelectStation}
+                onPlaySpotifyPlaylist={handlePlayFavoriteSpotifyPlaylist}
+                onToggleShuffle={(enabled) => void handleToggleShuffle(enabled)}
+                onRefreshSpotifyQueue={handleRefreshSpotifyQueue}
                 onControl={handleControl}
                 onVolumeChange={handleVolumeChange}
                 onToggleMute={handleToggleMute}
                 onQualityChange={handleQualityChange}
                 canAccessBackOffice={canAccessBackOffice}
                 onOpenBackOffice={() => setActiveTab('backoffice')}
+                onOpenSpotify={() => setActiveTab('spotify')}
                 lockScreenEnabled={lockScreenEnabled}
                 lockScreenSupported={lockScreenSupported}
                 onToggleLockScreen={() => void handleToggleLockScreen()}
@@ -630,7 +698,13 @@ export default function App() {
                 spotifyOAuth={spotifyOAuth}
                 spotifyPlaylists={spotifyPlaylists}
                 sessionToken={sessionToken}
-                onSpotifyOAuthChanged={setSpotifyOAuth}
+                isAdmin={auth.authenticated && auth.role === 'admin'}
+                canAccessBackOffice={canAccessBackOffice}
+                onOpenBackOfficeSpotify={() => {
+                  setBackOfficeTab('spotify');
+                  setActiveTab('backoffice');
+                }}
+                onSpotifyPlaylistsUpdated={setSpotifyPlaylists}
                 onPlaybackUpdated={setPlaybackState}
                 onSimulateSpotify={handleSimulateSpotify}
                 onReturnToRadio={handleReturnToRadio}
@@ -644,7 +718,9 @@ export default function App() {
                 adminToken={sessionToken}
                 stations={stations}
                 spotifyPlaylists={spotifyPlaylists}
+                spotifyOAuth={spotifyOAuth}
                 settings={settings}
+                initialTab={backOfficeTab}
                 onAuthenticated={(token, nextAuth) => {
                   setSessionToken(token);
                   setAuth(nextAuth);
@@ -659,6 +735,7 @@ export default function App() {
                 }}
                 onStationsUpdated={setStations}
                 onSpotifyPlaylistsUpdated={setSpotifyPlaylists}
+                onSpotifyOAuthChanged={setSpotifyOAuth}
                 onSettingsUpdated={setSettings}
                 onTestPlayStation={(stationId) => {
                   setActiveTab('tuner');

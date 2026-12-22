@@ -6,6 +6,7 @@ import type {
   AudioDriverMode,
   AudioSettings,
   PlaybackState,
+  QueueTrack,
   Station,
   StreamQuality,
   TrackMetadata,
@@ -23,6 +24,61 @@ interface RadioParadiseNowPlaying {
   cover?: string;
   cover_med?: string;
 }
+
+interface RadioParadiseBlockSong {
+  event?: string;
+  song_id?: string;
+  artist?: string;
+  title?: string;
+  album?: string;
+  year?: string | number;
+  cover?: string;
+  cover_med?: string;
+}
+
+interface RadioParadiseBlockResponse {
+  image_base?: string;
+  song?: Record<string, RadioParadiseBlockSong>;
+}
+
+const PREVIEW_SPOTIFY_TRACKS: Array<{
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl?: string;
+}> = [
+  {
+    id: 'preview-sp-1',
+    title: 'Time (You and I)',
+    artist: 'Khruangbin',
+    album: 'Mordechai',
+  },
+  {
+    id: 'preview-sp-2',
+    title: 'So We Won\'t Forget',
+    artist: 'Khruangbin',
+    album: 'Mordechai',
+  },
+  {
+    id: 'preview-sp-3',
+    title: 'Feels Like We Only Go Backwards',
+    artist: 'Tame Impala',
+    album: 'Lonerism',
+  },
+  {
+    id: 'preview-sp-4',
+    title: 'Redbone',
+    artist: 'Childish Gambino',
+    album: 'Awaken, My Love!',
+  },
+  {
+    id: 'preview-sp-5',
+    title: 'White Ferrari',
+    artist: 'Frank Ocean',
+    album: 'Blonde',
+  },
+];
 
 interface ParsedAlsaCard {
   cardNumber: number;
@@ -94,8 +150,11 @@ function parseAplayOutput(stdout: string): ParsedAlsaCard[] {
 export class AudioController {
   private mpvProcess: ChildProcess | null = null;
   private metadataTimer: ReturnType<typeof setInterval> | null = null;
+  private channelArtTimer: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<StateListener>();
   private state: PlaybackState;
+  private channelArt: Record<number, string> = {};
+  private previewSpotifyIndex = 0;
 
   constructor() {
     const settings = store.getSettings();
@@ -117,10 +176,21 @@ export class AudioController {
         connected: false,
         deviceName: settings.spotifyDeviceName,
         event: 'idle',
+        shuffle: false,
       },
+      queue: [],
+      history: [],
+      queueSourceNote: null,
+      channelArt: {},
       lastError: null,
       updatedAt: new Date().toISOString(),
     };
+
+    // Periodically hydrate live Radio Paradise cover art for Favorites thumbnails
+    void this.refreshRadioParadiseChannelArt();
+    this.channelArtTimer = setInterval(() => {
+      void this.refreshRadioParadiseChannelArt();
+    }, 120_000);
   }
 
   public subscribe(listener: StateListener): () => void {
@@ -145,7 +215,81 @@ export class AudioController {
       ...this.state,
       track: this.state.track ? { ...this.state.track } : null,
       spotify: { ...this.state.spotify },
+      queue: this.state.queue.map((item) => ({ ...item })),
+      history: this.state.history.map((item) => ({ ...item })),
+      channelArt: { ...this.channelArt },
     };
+  }
+
+  private pushHistoryTrack(track: TrackMetadata | null | undefined): void {
+    if (!track || !track.title || !track.artist) return;
+    if (track.title === 'Live Broadcast' || track.title === 'Live Internet Radio') return;
+    const key = `${track.artist.toLowerCase()}::${track.title.toLowerCase()}`;
+    const existingHead = this.state.history[0];
+    if (
+      existingHead &&
+      `${existingHead.artist.toLowerCase()}::${existingHead.title.toLowerCase()}` === key
+    ) {
+      return;
+    }
+    const entry: QueueTrack = {
+      id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      coverUrl: track.coverUrl,
+      playedAt: new Date().toISOString(),
+    };
+    this.state.history = [
+      entry,
+      ...this.state.history.filter(
+        (item) => `${item.artist.toLowerCase()}::${item.title.toLowerCase()}` !== key
+      ),
+    ].slice(0, 15);
+  }
+
+  private async refreshRadioParadiseChannelArt(): Promise<void> {
+    const stations = store.getStations();
+    const channels = Array.from(
+      new Set(
+        stations
+          .map((s) => s.rpChannel)
+          .filter((c): c is number => typeof c === 'number' && Number.isInteger(c) && c >= 0 && c <= 5)
+      )
+    );
+    if (channels.length === 0) return;
+
+    let changed = false;
+    await Promise.all(
+      channels.map(async (chan) => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        try {
+          const resp = await fetch(`https://api.radioparadise.com/api/now_playing?chan=${chan}`, {
+            signal: controller.signal,
+            headers: { Accept: 'application/json' },
+          });
+          if (!resp.ok) return;
+          const data = (await resp.json()) as RadioParadiseNowPlaying;
+          const rawCover = data.cover_med || data.cover;
+          if (typeof rawCover === 'string' && rawCover.startsWith('https://')) {
+            if (this.channelArt[chan] !== rawCover) {
+              this.channelArt[chan] = rawCover;
+              changed = true;
+            }
+          }
+        } catch {
+          // Ignore transient network errors
+        } finally {
+          clearTimeout(timeout);
+        }
+      })
+    );
+
+    if (changed) {
+      this.state.channelArt = { ...this.channelArt };
+      this.emitState();
+    }
   }
 
   public listAlsaDevices(): AlsaDevice[] {
@@ -367,17 +511,21 @@ export class AudioController {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
+    const timeout = setTimeout(() => controller.abort(), 6500);
     try {
-      const response = await fetch(
-        `https://api.radioparadise.com/api/now_playing?chan=${chan}`,
-        {
+      const [npRes, blockRes] = await Promise.all([
+        fetch(`https://api.radioparadise.com/api/now_playing?chan=${chan}`, {
           signal: controller.signal,
           headers: { Accept: 'application/json' },
-        }
-      );
-      if (!response.ok) return;
-      const data = (await response.json()) as RadioParadiseNowPlaying;
+        }),
+        fetch(`https://api.radioparadise.com/api/get_block?chan=${chan}&info=true`, {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        }).catch(() => null),
+      ]);
+
+      if (!npRes.ok) return;
+      const data = (await npRes.json()) as RadioParadiseNowPlaying;
       if (this.state.source !== 'radio' || this.state.stationId !== station.id) {
         return;
       }
@@ -388,15 +536,111 @@ export class AudioController {
           ? rawCover
           : undefined;
 
+      if (safeCover) {
+        this.channelArt[chan] = safeCover;
+        this.state.channelArt = { ...this.channelArt };
+      }
+
+      const nextArtist = (data.artist || station.name).trim();
+      const nextTitle = (data.title || 'Live Broadcast').trim();
+
+      // Record previous track into rolling history when song changes
+      const prevTrack = this.state.track;
+      if (
+        prevTrack &&
+        prevTrack.title &&
+        prevTrack.artist &&
+        (prevTrack.title.toLowerCase() !== nextTitle.toLowerCase() ||
+          prevTrack.artist.toLowerCase() !== nextArtist.toLowerCase()) &&
+        prevTrack.artist !== station.name
+      ) {
+        this.pushHistoryTrack(prevTrack);
+      }
+
       this.state.track = {
-        artist: (data.artist || station.name).trim(),
-        title: (data.title || 'Live Broadcast').trim(),
+        artist: nextArtist,
+        title: nextTitle,
         album: data.album ? String(data.album).trim() : undefined,
         year: data.year ? String(data.year).trim() : undefined,
         coverUrl: safeCover,
         bitrateLabel: quality === 'flac' && station.flacStreamUrl ? 'FLAC Lossless' : '320 kbps AAC',
         updatedAt: new Date().toISOString(),
       };
+
+      // Parse upcoming & preceding songs from Radio Paradise block feed
+      if (blockRes && blockRes.ok) {
+        try {
+          const blockData = (await blockRes.json()) as RadioParadiseBlockResponse;
+          const imgBaseRaw = blockData.image_base || '//img.radioparadise.com/';
+          const imgBase = imgBaseRaw.startsWith('//')
+            ? `https:${imgBaseRaw}`
+            : imgBaseRaw.startsWith('https://')
+              ? imgBaseRaw
+              : 'https://img.radioparadise.com/';
+
+          const songs = Object.keys(blockData.song || {})
+            .sort((a, b) => Number(a) - Number(b))
+            .map((k) => blockData.song![k])
+            .filter((s): s is RadioParadiseBlockSong => Boolean(s && s.title && s.artist));
+
+          const normalizeCover = (c?: string): string | undefined => {
+            if (!c) return undefined;
+            if (c.startsWith('https://')) return c;
+            if (c.startsWith('//')) return `https:${c}`;
+            const cleaned = c.replace(/^\/+/, '');
+            return `${imgBase.replace(/\/+$/, '')}/${cleaned}`;
+          };
+
+          const toQueueTrack = (s: RadioParadiseBlockSong, idx: number): QueueTrack => ({
+            id: `rp-${chan}-${s.event || s.song_id || idx}`,
+            title: (s.title || '').trim(),
+            artist: (s.artist || '').trim(),
+            album: s.album ? String(s.album).trim() : undefined,
+            coverUrl: normalizeCover(s.cover_med || s.cover),
+          });
+
+          const matchIdx = songs.findIndex(
+            (s) =>
+              (s.title || '').trim().toLowerCase() === nextTitle.toLowerCase() &&
+              (s.artist || '').trim().toLowerCase() === nextArtist.toLowerCase()
+          );
+
+          if (matchIdx !== -1) {
+            const upcoming = songs.slice(matchIdx + 1).map(toQueueTrack);
+            this.state.queue = upcoming;
+            this.state.queueSourceNote =
+              upcoming.length > 0
+                ? 'Radio Paradise live block'
+                : 'Next Radio Paradise block loading shortly';
+
+            // Pre-populate earlier songs from the block into Previous if not already present
+            const blockEarlier = songs.slice(0, matchIdx).reverse().map(toQueueTrack);
+            for (const earlier of blockEarlier.reverse()) {
+              const key = `${earlier.artist.toLowerCase()}::${earlier.title.toLowerCase()}`;
+              const exists = this.state.history.some(
+                (h) => `${h.artist.toLowerCase()}::${h.title.toLowerCase()}` === key
+              );
+              if (!exists) {
+                this.state.history = [earlier, ...this.state.history].slice(0, 15);
+              }
+            }
+          } else if (songs.length > 0) {
+            // If current song wasn't matched verbatim, list remaining block songs as upcoming
+            const upcoming = songs
+              .filter(
+                (s) =>
+                  (s.title || '').trim().toLowerCase() !== nextTitle.toLowerCase()
+              )
+              .slice(0, 6)
+              .map(toQueueTrack);
+            this.state.queue = upcoming;
+            this.state.queueSourceNote = 'Radio Paradise live block';
+          }
+        } catch {
+          // Keep existing queue silently if block JSON fails
+        }
+      }
+
       this.emitState();
     } catch {
       // Keep existing track info silently if metadata fetch times out
@@ -408,22 +652,34 @@ export class AudioController {
   private startMetadataPolling(station: Station, quality: StreamQuality): void {
     this.stopMetadataPoller();
 
+    const cachedArt =
+      station.rpChannel !== null && station.rpChannel !== undefined
+        ? this.channelArt[station.rpChannel]
+        : undefined;
+
     const fallbackTrack: TrackMetadata = {
       artist: station.name,
       title: station.genre || 'Live Internet Radio',
       album: station.description,
+      coverUrl: station.thumbnailUrl || cachedArt,
       bitrateLabel: quality === 'flac' && station.flacStreamUrl ? 'FLAC Lossless' : '320 kbps Stream',
       updatedAt: new Date().toISOString(),
     };
     this.state.track = fallbackTrack;
+    this.state.queue = [];
+    this.state.history = [];
 
     if (station.rpChannel !== null && station.rpChannel !== undefined) {
+      this.state.queueSourceNote = 'Loading Radio Paradise upcoming set...';
       void this.fetchRadioParadiseMetadata(station, quality);
       this.metadataTimer = setInterval(() => {
         if (this.state.source === 'radio' && this.state.stationId === station.id) {
           void this.fetchRadioParadiseMetadata(station, quality);
         }
       }, 20_000);
+    } else {
+      this.state.queueSourceNote =
+        'Live radio streams do not publish upcoming songs. Previously played tracks appear as metadata updates.';
     }
   }
 
@@ -467,6 +723,37 @@ export class AudioController {
     const stations = store.getStations();
 
     if (action === 'next' || action === 'prev') {
+      if (this.state.source === 'spotify') {
+        // In browser preview mode, cycle through preview Spotify tracks to demonstrate Queue & Previous
+        if (this.state.driverMode === 'browser') {
+          const delta = action === 'next' ? 1 : -1;
+          this.previewSpotifyIndex =
+            (this.previewSpotifyIndex + delta + PREVIEW_SPOTIFY_TRACKS.length) %
+            PREVIEW_SPOTIFY_TRACKS.length;
+          const nextTrack = PREVIEW_SPOTIFY_TRACKS[this.previewSpotifyIndex];
+          const upcoming = Array.from({ length: PREVIEW_SPOTIFY_TRACKS.length - 1 }, (_, i) => {
+            const item =
+              PREVIEW_SPOTIFY_TRACKS[
+                (this.previewSpotifyIndex + i + 1) % PREVIEW_SPOTIFY_TRACKS.length
+              ];
+            return {
+              id: item.id,
+              title: item.title,
+              artist: item.artist,
+              album: item.album,
+            };
+          });
+          this.handleSpotifyEvent({
+            event: 'playing',
+            title: nextTrack.title,
+            artist: nextTrack.artist,
+            album: nextTrack.album,
+            queue: upcoming,
+            queueSourceNote: 'Preview Spotify queue',
+          });
+        }
+        return this.getState();
+      }
       if (stations.length === 0) return this.getState();
       const currentIdx = stations.findIndex((s) => s.id === this.state.stationId);
       const delta = action === 'next' ? 1 : -1;
@@ -484,6 +771,9 @@ export class AudioController {
       this.state.status = 'stopped';
       this.state.streamUrl = null;
       this.state.track = null;
+      this.state.queue = [];
+      this.state.history = [];
+      this.state.queueSourceNote = null;
       this.state.lastError = null;
       this.state.spotify = {
         ...this.state.spotify,
@@ -553,6 +843,65 @@ export class AudioController {
     return this.getState();
   }
 
+  public setSpotifyShuffle(enabled: boolean): PlaybackState {
+    this.state.spotify = {
+      ...this.state.spotify,
+      shuffle: enabled,
+    };
+    this.emitState();
+    return this.getState();
+  }
+
+  public setSpotifyQueue(
+    queue: QueueTrack[],
+    options?: { shuffle?: boolean; note?: string | null; currentTrack?: QueueTrack }
+  ): PlaybackState {
+    if (this.state.source === 'spotify') {
+      this.state.queue = queue.slice(0, 18);
+      if (options?.note !== undefined) {
+        this.state.queueSourceNote = options.note;
+      }
+      if (typeof options?.shuffle === 'boolean') {
+        this.state.spotify = {
+          ...this.state.spotify,
+          shuffle: options.shuffle,
+        };
+      }
+      if (options?.currentTrack) {
+        const cur = options.currentTrack;
+        const prev = this.state.track;
+        if (
+          prev &&
+          prev.title &&
+          prev.artist &&
+          (prev.title.toLowerCase() !== cur.title.toLowerCase() ||
+            prev.artist.toLowerCase() !== cur.artist.toLowerCase()) &&
+          !prev.artist.startsWith('Spotify Soloist') &&
+          !prev.artist.startsWith('Spotify ·')
+        ) {
+          this.pushHistoryTrack(prev);
+        }
+        this.state.track = {
+          artist: cur.artist,
+          title: cur.title,
+          album: cur.album,
+          coverUrl: cur.coverUrl || this.state.track?.coverUrl,
+          bitrateLabel: 'Spotify Connect · 320 kbps',
+          updatedAt: new Date().toISOString(),
+        };
+        this.state.spotify = {
+          ...this.state.spotify,
+          artist: cur.artist,
+          title: cur.title,
+          album: cur.album,
+          coverUrl: cur.coverUrl || this.state.spotify.coverUrl,
+        };
+      }
+      this.emitState();
+    }
+    return this.getState();
+  }
+
   public handleSpotifyEvent(payload: {
     event: string;
     artist?: string;
@@ -560,6 +909,11 @@ export class AudioController {
     album?: string;
     coverUrl?: string;
     volume?: number;
+    shuffle?: boolean;
+    contextUri?: string;
+    contextName?: string;
+    queue?: QueueTrack[];
+    queueSourceNote?: string | null;
   }): PlaybackState {
     const settings = store.getSettings();
     const ev = (payload.event || '').toLowerCase().trim();
@@ -578,10 +932,15 @@ export class AudioController {
 
     const takeoverEvents = new Set(['session_connected', 'playing', 'started', 'changed', 'track_changed']);
     if (takeoverEvents.has(ev)) {
+      const switchedFromRadio = this.state.source === 'radio';
       // Automatically stop/pause radio so ALSA hardware is released cleanly for Spotify Connect
-      if (settings.autoTakeoverSpotify || this.state.source === 'radio') {
+      if (settings.autoTakeoverSpotify || switchedFromRadio) {
         this.stopMpvProcess();
         this.stopMetadataPoller();
+      }
+      if (switchedFromRadio) {
+        this.state.queue = [];
+        this.state.history = [];
       }
 
       const prevSpotify = this.state.spotify;
@@ -592,6 +951,21 @@ export class AudioController {
         payload.coverUrl && payload.coverUrl.startsWith('https://')
           ? payload.coverUrl
           : prevSpotify.coverUrl;
+
+      // Record previous Spotify song in history when the track changes
+      const prevTrack = this.state.track;
+      if (
+        !switchedFromRadio &&
+        prevTrack &&
+        prevTrack.title &&
+        prevTrack.artist &&
+        (prevTrack.title.toLowerCase() !== title.toLowerCase() ||
+          prevTrack.artist.toLowerCase() !== artist.toLowerCase()) &&
+        !prevTrack.artist.startsWith('Spotify Soloist') &&
+        !prevTrack.artist.startsWith('Spotify ·')
+      ) {
+        this.pushHistoryTrack(prevTrack);
+      }
 
       this.state.source = 'spotify';
       this.state.status = ev === 'session_connected' ? 'buffering' : 'playing';
@@ -605,6 +979,10 @@ export class AudioController {
         title,
         album,
         coverUrl,
+        shuffle:
+          typeof payload.shuffle === 'boolean' ? payload.shuffle : Boolean(prevSpotify.shuffle),
+        contextUri: payload.contextUri ?? prevSpotify.contextUri,
+        contextName: payload.contextName ?? prevSpotify.contextName,
         lastEventAt: new Date().toISOString(),
       };
       this.state.track = {
@@ -615,6 +993,14 @@ export class AudioController {
         bitrateLabel: 'Spotify Connect · 320 kbps',
         updatedAt: new Date().toISOString(),
       };
+      if (Array.isArray(payload.queue)) {
+        this.state.queue = payload.queue;
+      }
+      if (payload.queueSourceNote !== undefined) {
+        this.state.queueSourceNote = payload.queueSourceNote;
+      } else if (!this.state.queueSourceNote) {
+        this.state.queueSourceNote = 'Live Spotify queue';
+      }
       this.emitState();
       return this.getState();
     }
@@ -626,6 +1012,10 @@ export class AudioController {
           ...this.state.spotify,
           connected: true,
           event: 'paused',
+          shuffle:
+            typeof payload.shuffle === 'boolean'
+              ? payload.shuffle
+              : Boolean(this.state.spotify.shuffle),
           lastEventAt: new Date().toISOString(),
         };
         this.emitState();
@@ -638,10 +1028,14 @@ export class AudioController {
         this.state.source = 'idle';
         this.state.status = 'stopped';
         this.state.track = null;
+        this.state.queue = [];
+        this.state.history = [];
+        this.state.queueSourceNote = null;
         this.state.spotify = {
           connected: false,
           deviceName: settings.spotifyDeviceName,
           event: ev,
+          shuffle: false,
           lastEventAt: new Date().toISOString(),
         };
         this.emitState();
@@ -676,6 +1070,10 @@ export class AudioController {
   public shutdown(): void {
     this.stopMpvProcess();
     this.stopMetadataPoller();
+    if (this.channelArtTimer) {
+      clearInterval(this.channelArtTimer);
+      this.channelArtTimer = null;
+    }
   }
 }
 

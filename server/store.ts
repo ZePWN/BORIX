@@ -28,6 +28,16 @@ export interface StoredTrustedDevice extends Omit<TrustedDeviceRecord, 'isCurren
   tokenHash: string;
 }
 
+export interface StoredSpotifyAccount {
+  accessTokenEnc: string;
+  refreshTokenEnc: string | null;
+  tokenExpiresAt: number;
+  displayName?: string;
+  product?: string;
+  connectedAt: string;
+  updatedAt: string;
+}
+
 interface PersistedConfig {
   version: number;
   adminPinHash: string | null;
@@ -36,6 +46,7 @@ interface PersistedConfig {
   requireDeviceAuth: boolean;
   userPins: StoredUserPin[];
   trustedDevices: StoredTrustedDevice[];
+  spotifyAccount: StoredSpotifyAccount | null;
   spotifyPlaylists: SpotifyPlaylistPreset[];
   settings: AudioSettings;
   stations: Station[];
@@ -201,6 +212,36 @@ class BorixStore {
               }
             : null;
 
+        const spotifyAccount =
+          parsed.spotifyAccount &&
+          typeof parsed.spotifyAccount.accessTokenEnc === 'string' &&
+          typeof parsed.spotifyAccount.tokenExpiresAt === 'number'
+            ? {
+                accessTokenEnc: parsed.spotifyAccount.accessTokenEnc,
+                refreshTokenEnc:
+                  typeof parsed.spotifyAccount.refreshTokenEnc === 'string'
+                    ? parsed.spotifyAccount.refreshTokenEnc
+                    : null,
+                tokenExpiresAt: parsed.spotifyAccount.tokenExpiresAt,
+                displayName:
+                  typeof parsed.spotifyAccount.displayName === 'string'
+                    ? parsed.spotifyAccount.displayName
+                    : undefined,
+                product:
+                  typeof parsed.spotifyAccount.product === 'string'
+                    ? parsed.spotifyAccount.product
+                    : undefined,
+                connectedAt:
+                  typeof parsed.spotifyAccount.connectedAt === 'string'
+                    ? parsed.spotifyAccount.connectedAt
+                    : new Date().toISOString(),
+                updatedAt:
+                  typeof parsed.spotifyAccount.updatedAt === 'string'
+                    ? parsed.spotifyAccount.updatedAt
+                    : new Date().toISOString(),
+              }
+            : null;
+
         return {
           version: 2,
           adminPinHash: typeof parsed.adminPinHash === 'string' ? parsed.adminPinHash : null,
@@ -225,14 +266,24 @@ class BorixStore {
                   typeof d.tokenHash === 'string'
               )
             : [],
+          spotifyAccount,
           spotifyPlaylists: Array.isArray(parsed.spotifyPlaylists)
-            ? parsed.spotifyPlaylists.filter(
-                (p): p is SpotifyPlaylistPreset =>
-                  Boolean(p) &&
-                  typeof p.id === 'string' &&
-                  typeof p.name === 'string' &&
-                  typeof p.uri === 'string'
-              )
+            ? parsed.spotifyPlaylists
+                .filter(
+                  (p): p is SpotifyPlaylistPreset =>
+                    Boolean(p) &&
+                    typeof p.id === 'string' &&
+                    typeof p.name === 'string' &&
+                    typeof p.uri === 'string'
+                )
+                .map((p) => ({
+                  ...p,
+                  favorite: typeof p.favorite === 'boolean' ? p.favorite : true,
+                  source:
+                    p.source === 'spotify_library' || p.source === 'backoffice'
+                      ? p.source
+                      : 'backoffice',
+                }))
             : [],
           settings: {
             ...defaults,
@@ -258,6 +309,7 @@ class BorixStore {
       requireDeviceAuth: false,
       userPins: [],
       trustedDevices: [],
+      spotifyAccount: null,
       spotifyPlaylists: [],
       settings: createDefaultSettings(),
       stations: createDefaultStations(),
@@ -531,6 +583,28 @@ class BorixStore {
     return true;
   }
 
+  // Persistent Encrypted Spotify OAuth Account (shared across all signed-in devices)
+  public getSpotifyAccount(): StoredSpotifyAccount | null {
+    return this.config.spotifyAccount ? { ...this.config.spotifyAccount } : null;
+  }
+
+  public setSpotifyAccount(account: StoredSpotifyAccount): void {
+    this.config = {
+      ...this.config,
+      spotifyAccount: { ...account },
+    };
+    this.saveConfig(this.config);
+  }
+
+  public clearSpotifyAccount(): void {
+    if (!this.config.spotifyAccount) return;
+    this.config = {
+      ...this.config,
+      spotifyAccount: null,
+    };
+    this.saveConfig(this.config);
+  }
+
   // Spotify Playlist Presets
   public getSpotifyPlaylists(): SpotifyPlaylistPreset[] {
     return this.config.spotifyPlaylists.map((p) => ({ ...p }));
@@ -541,6 +615,8 @@ class BorixStore {
   ): SpotifyPlaylistPreset {
     const created: SpotifyPlaylistPreset = {
       ...preset,
+      favorite: typeof preset.favorite === 'boolean' ? preset.favorite : true,
+      source: preset.source || 'backoffice',
       createdAt: new Date().toISOString(),
     };
     this.config = {
@@ -549,6 +625,73 @@ class BorixStore {
     };
     this.saveConfig(this.config);
     return { ...created };
+  }
+
+  public updateSpotifyPlaylist(
+    id: string,
+    patch: Partial<Omit<SpotifyPlaylistPreset, 'id' | 'createdAt'>>
+  ): SpotifyPlaylistPreset | null {
+    const idx = this.config.spotifyPlaylists.findIndex((p) => p.id === id);
+    if (idx === -1) return null;
+    const updated: SpotifyPlaylistPreset = {
+      ...this.config.spotifyPlaylists[idx],
+      ...patch,
+      id,
+    };
+    const next = this.config.spotifyPlaylists.slice();
+    next[idx] = updated;
+    this.config = { ...this.config, spotifyPlaylists: next };
+    this.saveConfig(this.config);
+    return { ...updated };
+  }
+
+  public toggleSpotifyPlaylistFavoriteByUri(payload: {
+    id: string;
+    uri: string;
+    name: string;
+    description: string;
+    coverUrl?: string;
+    source?: 'backoffice' | 'spotify_library';
+  }): { favorited: boolean; spotifyPlaylists: SpotifyPlaylistPreset[] } {
+    const existingIdx = this.config.spotifyPlaylists.findIndex((p) => p.uri === payload.uri);
+    if (existingIdx !== -1) {
+      const existing = this.config.spotifyPlaylists[existingIdx];
+      const nextFav = !existing.favorite;
+      // If it was added only from the user's Spotify library and is now unstarred, remove it cleanly
+      if (!nextFav && existing.source === 'spotify_library') {
+        const remaining = this.config.spotifyPlaylists.filter((_, idx) => idx !== existingIdx);
+        this.config = { ...this.config, spotifyPlaylists: remaining };
+        this.saveConfig(this.config);
+        return { favorited: false, spotifyPlaylists: this.getSpotifyPlaylists() };
+      }
+
+      const next = this.config.spotifyPlaylists.slice();
+      next[existingIdx] = {
+        ...existing,
+        favorite: nextFav,
+        coverUrl: existing.coverUrl || payload.coverUrl,
+      };
+      this.config = { ...this.config, spotifyPlaylists: next };
+      this.saveConfig(this.config);
+      return { favorited: nextFav, spotifyPlaylists: this.getSpotifyPlaylists() };
+    }
+
+    const created: SpotifyPlaylistPreset = {
+      id: payload.id,
+      name: payload.name,
+      uri: payload.uri,
+      description: payload.description,
+      coverUrl: payload.coverUrl,
+      favorite: true,
+      source: payload.source || 'spotify_library',
+      createdAt: new Date().toISOString(),
+    };
+    this.config = {
+      ...this.config,
+      spotifyPlaylists: [...this.config.spotifyPlaylists, created],
+    };
+    this.saveConfig(this.config);
+    return { favorited: true, spotifyPlaylists: this.getSpotifyPlaylists() };
   }
 
   public deleteSpotifyPlaylist(id: string): boolean {

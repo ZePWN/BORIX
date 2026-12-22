@@ -52,6 +52,7 @@ export interface BorixEventHandlers {
   onSpotifyPlaylists: (playlists: SpotifyPlaylistPreset[]) => void;
   onSettings: (settings: AudioSettings) => void;
   onSoloist: (soloist: SoloistStatus) => void;
+  onSpotifyOAuth?: (status: SpotifyOAuthStatus) => void;
   onDeviceRevoked?: (payload: { deviceId: string }) => void;
 }
 
@@ -128,6 +129,8 @@ export function subscribeBorixEvents(
               handlers.onSettings(JSON.parse(rawData) as AudioSettings);
             } else if (eventName === 'soloist') {
               handlers.onSoloist(JSON.parse(rawData) as SoloistStatus);
+            } else if (eventName === 'spotifyOAuth') {
+              handlers.onSpotifyOAuth?.(JSON.parse(rawData) as SpotifyOAuthStatus);
             } else if (eventName === 'deviceRevoked') {
               handlers.onDeviceRevoked?.(JSON.parse(rawData) as { deviceId: string });
             }
@@ -250,7 +253,7 @@ export const borixApi = {
   },
 
   playSpotifyPlaylist(
-    payload: { uri: string; name?: string; coverUrl?: string },
+    payload: { uri: string; name?: string; coverUrl?: string; shuffle?: boolean },
     token?: string | null
   ): Promise<{ ok: boolean; via: 'soloist' | 'web_api'; state: PlaybackState }> {
     return requestJson(
@@ -263,14 +266,85 @@ export const borixApi = {
     );
   },
 
+  setSpotifyShuffle(
+    enabled: boolean,
+    token?: string | null
+  ): Promise<{ ok: boolean; dispatched: boolean; state: PlaybackState }> {
+    return requestJson(
+      '/api/spotify/shuffle',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      },
+      token
+    );
+  },
+
+  getSpotifyQueue(token?: string | null): Promise<{
+    connected: boolean;
+    queue: PlaybackState['queue'];
+    history: PlaybackState['history'];
+    shuffle?: boolean;
+    note?: string | null;
+    state: PlaybackState;
+  }> {
+    return requestJson('/api/spotify/queue', {}, token);
+  },
+
+  toggleSpotifyFavorite(
+    payload: {
+      uri: string;
+      name: string;
+      description?: string;
+      coverUrl?: string;
+      source?: 'backoffice' | 'spotify_library';
+    },
+    token?: string | null
+  ): Promise<{ favorited: boolean; spotifyPlaylists: SpotifyPlaylistPreset[] }> {
+    return requestJson(
+      '/api/spotify/favorites/toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token
+    );
+  },
+
   addSpotifyPreset(
-    payload: { name: string; uri: string; description: string; coverUrl?: string },
+    payload: {
+      name: string;
+      uri: string;
+      description: string;
+      coverUrl?: string;
+      favorite?: boolean;
+    },
     adminToken: string
   ): Promise<{ preset: SpotifyPlaylistPreset; spotifyPlaylists: SpotifyPlaylistPreset[] }> {
     return requestJson(
       '/api/spotify/presets',
       {
         method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  updateSpotifyPreset(
+    id: string,
+    payload: Partial<{
+      name: string;
+      description: string;
+      coverUrl: string;
+      favorite: boolean;
+    }>,
+    adminToken: string
+  ): Promise<{ preset: SpotifyPlaylistPreset; spotifyPlaylists: SpotifyPlaylistPreset[] }> {
+    return requestJson(
+      `/api/spotify/presets/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
         body: JSON.stringify(payload),
       },
       adminToken

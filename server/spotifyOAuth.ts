@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import type { SpotifyOAuthStatus, SpotifyWebPlaylist } from '../src/shared/types.ts';
+import { store } from './store.ts';
+import { decryptSecret, encryptSecret } from './totp.ts';
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_PENDING_STATES = 1000;
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const MAX_SESSIONS = 2000;
 
 export const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize';
 export const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
@@ -28,18 +28,18 @@ interface SpotifySessionEntry {
   accessToken: string;
   refreshToken?: string;
   tokenExpiresAt: number;
-  sessionExpiresAt: number;
   displayName?: string;
   product?: string;
+  connectedAt: string;
 }
 
 const globalStore = globalThis as typeof globalThis & {
   __borixOauthPendingStates?: Map<string, PendingStateEntry>;
-  __borixSpotifySessions?: Map<string, SpotifySessionEntry>;
+  __borixSpotifyAccountCache?: SpotifySessionEntry | null;
+  __borixSpotifyRefreshInFlight?: Promise<string | null> | null;
 };
 
 const pendingStates = (globalStore.__borixOauthPendingStates ??= new Map());
-const spotifySessions = (globalStore.__borixSpotifySessions ??= new Map());
 
 export function getAppUrl(): string {
   const raw = process.env['APP_URL'] || 'http://localhost:3000';
@@ -110,8 +110,49 @@ export function consumeOAuthState(
   );
 }
 
+function persistSpotifyEntry(entry: SpotifySessionEntry): void {
+  const nowIso = new Date().toISOString();
+  globalStore.__borixSpotifyAccountCache = { ...entry };
+  store.setSpotifyAccount({
+    accessTokenEnc: encryptSecret(entry.accessToken),
+    refreshTokenEnc: entry.refreshToken ? encryptSecret(entry.refreshToken) : null,
+    tokenExpiresAt: entry.tokenExpiresAt,
+    displayName: entry.displayName,
+    product: entry.product,
+    connectedAt: entry.connectedAt || nowIso,
+    updatedAt: nowIso,
+  });
+}
+
+function hydrateSpotifyEntry(): SpotifySessionEntry | null {
+  if (globalStore.__borixSpotifyAccountCache) {
+    return globalStore.__borixSpotifyAccountCache;
+  }
+
+  const stored = store.getSpotifyAccount();
+  if (!stored) return null;
+
+  const accessToken = decryptSecret(stored.accessTokenEnc);
+  const refreshToken = stored.refreshTokenEnc ? decryptSecret(stored.refreshTokenEnc) : null;
+
+  if (!accessToken && !refreshToken) {
+    return null;
+  }
+
+  const hydrated: SpotifySessionEntry = {
+    accessToken: accessToken || '',
+    refreshToken: refreshToken || undefined,
+    tokenExpiresAt: accessToken ? stored.tokenExpiresAt : 0,
+    displayName: stored.displayName,
+    product: stored.product,
+    connectedAt: stored.connectedAt,
+  };
+  globalStore.__borixSpotifyAccountCache = hydrated;
+  return hydrated;
+}
+
 export function saveSpotifySession(
-  sessionId: string,
+  _sessionId: string,
   data: {
     accessToken: string;
     refreshToken?: string;
@@ -121,41 +162,34 @@ export function saveSpotifySession(
   }
 ): void {
   const now = Date.now();
-  for (const [key, entry] of spotifySessions.entries()) {
-    if (entry.sessionExpiresAt <= now) spotifySessions.delete(key);
-  }
-  while (spotifySessions.size >= MAX_SESSIONS) {
-    const oldestKey = spotifySessions.keys().next().value;
-    if (!oldestKey) break;
-    spotifySessions.delete(oldestKey);
-  }
-  spotifySessions.set(sessionId, {
+  const existing = hydrateSpotifyEntry();
+  const entry: SpotifySessionEntry = {
     accessToken: data.accessToken,
-    refreshToken: data.refreshToken,
+    refreshToken: data.refreshToken || existing?.refreshToken,
     tokenExpiresAt: now + Math.max(60, data.expiresInSeconds - 60) * 1000,
-    sessionExpiresAt: now + SESSION_TTL_MS,
-    displayName: data.displayName,
-    product: data.product,
-  });
+    displayName: data.displayName ?? existing?.displayName,
+    product: data.product ?? existing?.product,
+    connectedAt: existing?.connectedAt || new Date(now).toISOString(),
+  };
+  persistSpotifyEntry(entry);
 }
 
-export function getSpotifySession(sessionId: string | undefined): SpotifySessionEntry | null {
-  if (!sessionId) return null;
-  const entry = spotifySessions.get(sessionId);
-  if (!entry) return null;
-  if (entry.sessionExpiresAt <= Date.now()) {
-    spotifySessions.delete(sessionId);
-    return null;
-  }
-  return entry;
+export function getSpotifySession(_sessionId?: string): SpotifySessionEntry | null {
+  return hydrateSpotifyEntry();
 }
 
-export function deleteSpotifySession(sessionId: string | undefined): void {
-  if (sessionId) spotifySessions.delete(sessionId);
+export function hasConnectedSpotifyAccount(): boolean {
+  return Boolean(hydrateSpotifyEntry());
 }
 
-export function getSpotifyOAuthStatus(sessionId: string | undefined): SpotifyOAuthStatus {
-  const session = getSpotifySession(sessionId);
+export function deleteSpotifySession(_sessionId?: string): void {
+  globalStore.__borixSpotifyAccountCache = null;
+  globalStore.__borixSpotifyRefreshInFlight = null;
+  store.clearSpotifyAccount();
+}
+
+export function getSpotifyOAuthStatus(_sessionId?: string): SpotifyOAuthStatus {
+  const session = hydrateSpotifyEntry();
   return {
     configured: isSpotifyOAuthConfigured(),
     connected: Boolean(session),
@@ -171,51 +205,81 @@ export function getSpotifyBasicAuthHeader(): string {
   return `Basic ${encoded}`;
 }
 
-export async function getValidSpotifyAccessToken(sessionId: string | undefined): Promise<string | null> {
-  const session = getSpotifySession(sessionId);
+export async function getValidSpotifyAccessToken(
+  _sessionId?: string,
+  options?: { forceRefresh?: boolean }
+): Promise<string | null> {
+  const session = hydrateSpotifyEntry();
   if (!session) return null;
 
-  if (Date.now() < session.tokenExpiresAt) {
+  if (!options?.forceRefresh && session.accessToken && Date.now() < session.tokenExpiresAt) {
     return session.accessToken;
   }
 
   if (!session.refreshToken || !isSpotifyOAuthConfigured()) {
-    return session.accessToken;
+    return options?.forceRefresh ? null : session.accessToken || null;
   }
 
-  try {
-    const refreshResp = await fetch(SPOTIFY_TOKEN_URL, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Authorization: getSpotifyBasicAuthHeader(),
-      },
-      body: new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: session.refreshToken,
-      }),
-    });
+  // Deduplicate concurrent token refreshes across multiple devices
+  if (globalStore.__borixSpotifyRefreshInFlight) {
+    return globalStore.__borixSpotifyRefreshInFlight;
+  }
 
-    if (!refreshResp.ok) {
+  const refreshPromise = (async (): Promise<string | null> => {
+    try {
+      const refreshResp = await fetch(SPOTIFY_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: getSpotifyBasicAuthHeader(),
+        },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: session.refreshToken!,
+        }),
+      });
+
+      if (refreshResp.status === 400 || refreshResp.status === 401) {
+        const errBody = (await refreshResp.json().catch(() => ({}))) as { error?: string };
+        if (errBody.error === 'invalid_grant') {
+          // User revoked access in Spotify — clear stored credentials cleanly
+          deleteSpotifySession();
+        }
+        return null;
+      }
+
+      if (!refreshResp.ok) {
+        // Transient Spotify outage — keep stored refresh token intact
+        return null;
+      }
+
+      const data = (await refreshResp.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+      };
+
+      if (!data.access_token) return null;
+
+      const updated: SpotifySessionEntry = {
+        ...session,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || session.refreshToken,
+        tokenExpiresAt: Date.now() + Math.max(60, (data.expires_in ?? 3600) - 60) * 1000,
+      };
+      persistSpotifyEntry(updated);
+      return updated.accessToken;
+    } catch {
+      // Transient network error — keep stored refresh token intact
       return null;
+    } finally {
+      globalStore.__borixSpotifyRefreshInFlight = null;
     }
+  })();
 
-    const data = (await refreshResp.json()) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-    };
-
-    if (!data.access_token) return null;
-
-    session.accessToken = data.access_token;
-    if (data.refresh_token) session.refreshToken = data.refresh_token;
-    session.tokenExpiresAt = Date.now() + Math.max(60, (data.expires_in ?? 3600) - 60) * 1000;
-    return session.accessToken;
-  } catch {
-    return null;
-  }
+  globalStore.__borixSpotifyRefreshInFlight = refreshPromise;
+  return refreshPromise;
 }
 
 export async function fetchSpotifyProfile(accessToken: string): Promise<{
@@ -241,14 +305,14 @@ export async function fetchSpotifyProfile(accessToken: string): Promise<{
 }
 
 export async function fetchUserSpotifyPlaylists(
-  sessionId: string | undefined
+  sessionId?: string
 ): Promise<SpotifyWebPlaylist[]> {
-  const token = await getValidSpotifyAccessToken(sessionId);
+  let token = await getValidSpotifyAccessToken(sessionId);
   if (!token) {
     throw new Error('Spotify account is not connected.');
   }
 
-  const resp = await fetch('https://api.spotify.com/v1/me/playlists?limit=50', {
+  let resp = await fetch('https://api.spotify.com/v1/me/playlists?limit=50', {
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: 'application/json',
@@ -256,8 +320,23 @@ export async function fetchUserSpotifyPlaylists(
   });
 
   if (resp.status === 401) {
-    deleteSpotifySession(sessionId);
-    throw new Error('Spotify session expired. Please reconnect your Spotify account.');
+    const refreshed = await getValidSpotifyAccessToken(sessionId, { forceRefresh: true });
+    if (refreshed) {
+      token = refreshed;
+      resp = await fetch('https://api.spotify.com/v1/me/playlists?limit=50', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      });
+    }
+  }
+
+  if (resp.status === 401) {
+    if (!hasConnectedSpotifyAccount()) {
+      throw new Error('Spotify access was revoked. Please reconnect your Spotify account.');
+    }
+    throw new Error('Spotify authorization needs to be refreshed. Try again or reconnect Spotify.');
   }
 
   if (!resp.ok) {
@@ -292,16 +371,10 @@ export async function fetchUserSpotifyPlaylists(
     }));
 }
 
-export async function playPlaylistViaSpotifyWebApi(
-  sessionId: string | undefined,
-  contextUri: string,
+async function resolveSpotifyDeviceId(
+  token: string,
   preferredDeviceName: string
-): Promise<{ deviceName: string }> {
-  const token = await getValidSpotifyAccessToken(sessionId);
-  if (!token) {
-    throw new Error('Spotify account is not connected.');
-  }
-
+): Promise<{ deviceId?: string; deviceName: string }> {
   const devResp = await fetch('https://api.spotify.com/v1/me/player/devices', {
     headers: {
       Authorization: `Bearer ${token}`,
@@ -331,7 +404,215 @@ export async function playPlaylistViaSpotifyWebApi(
     }
   }
 
+  return { deviceId: targetDeviceId, deviceName: matchedDeviceName };
+}
+
+export async function setSpotifyShuffleViaWebApi(
+  sessionId: string | undefined,
+  enabled: boolean,
+  preferredDeviceName: string
+): Promise<boolean> {
+  const token = await getValidSpotifyAccessToken(sessionId);
+  if (!token) return false;
+
+  const { deviceId } = await resolveSpotifyDeviceId(token, preferredDeviceName);
+  const params = new URLSearchParams({ state: enabled ? 'true' : 'false' });
+  if (deviceId) params.set('device_id', deviceId);
+
+  const resp = await fetch(`https://api.spotify.com/v1/me/player/shuffle?${params.toString()}`, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  return resp.ok || resp.status === 204;
+}
+
+export async function controlSpotifyPlaybackViaWebApi(
+  sessionId: string | undefined,
+  action: 'pause' | 'resume' | 'next' | 'prev',
+  preferredDeviceName: string
+): Promise<boolean> {
+  const token = await getValidSpotifyAccessToken(sessionId);
+  if (!token) return false;
+
+  const { deviceId } = await resolveSpotifyDeviceId(token, preferredDeviceName);
+  const query = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
+
+  let url = '';
+  let method: 'PUT' | 'POST' = 'PUT';
+  if (action === 'pause') {
+    url = `https://api.spotify.com/v1/me/player/pause${query}`;
+    method = 'PUT';
+  } else if (action === 'resume') {
+    url = `https://api.spotify.com/v1/me/player/play${query}`;
+    method = 'PUT';
+  } else if (action === 'next') {
+    url = `https://api.spotify.com/v1/me/player/next${query}`;
+    method = 'POST';
+  } else if (action === 'prev') {
+    url = `https://api.spotify.com/v1/me/player/previous${query}`;
+    method = 'POST';
+  }
+
+  const resp = await fetch(url, {
+    method,
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return resp.ok || resp.status === 204;
+}
+
+export async function fetchSpotifyQueueViaWebApi(sessionId?: string): Promise<{
+  currentlyPlaying?: {
+    id: string;
+    title: string;
+    artist: string;
+    album?: string;
+    coverUrl?: string;
+    uri?: string;
+  };
+  queue: Array<{
+    id: string;
+    title: string;
+    artist: string;
+    album?: string;
+    coverUrl?: string;
+    uri?: string;
+  }>;
+  shuffle?: boolean;
+}> {
+  let token = await getValidSpotifyAccessToken(sessionId);
+  if (!token) {
+    throw new Error('Connect your Spotify account to view the live Up Next queue.');
+  }
+
+  const fetchPair = (accessToken: string) =>
+    Promise.all([
+      fetch('https://api.spotify.com/v1/me/player/queue', {
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+      }),
+      fetch('https://api.spotify.com/v1/me/player', {
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+      }).catch(() => null),
+    ]);
+
+  let [queueResp, playerResp] = await fetchPair(token);
+
+  if (queueResp.status === 401) {
+    const refreshed = await getValidSpotifyAccessToken(sessionId, { forceRefresh: true });
+    if (refreshed) {
+      token = refreshed;
+      [queueResp, playerResp] = await fetchPair(token);
+    }
+  }
+
+  if (queueResp.status === 401) {
+    if (!hasConnectedSpotifyAccount()) {
+      throw new Error('Spotify access was revoked. Please reconnect your Spotify account.');
+    }
+    throw new Error('Spotify authorization needs to be refreshed. Try again or reconnect Spotify.');
+  }
+
+  if (!queueResp.ok) {
+    throw new Error(`Spotify queue unavailable (${queueResp.status}).`);
+  }
+
+  interface SpotifyTrackItem {
+    id?: string;
+    name?: string;
+    uri?: string;
+    artists?: Array<{ name?: string }>;
+    album?: { name?: string; images?: Array<{ url?: string }> };
+    show?: { name?: string; images?: Array<{ url?: string }> };
+    images?: Array<{ url?: string }>;
+  }
+
+  const mapItem = (item: SpotifyTrackItem, index: number) => {
+    const coverCandidate =
+      item.album?.images?.[1]?.url ||
+      item.album?.images?.[0]?.url ||
+      item.images?.[0]?.url ||
+      item.show?.images?.[0]?.url;
+    return {
+      id: `${item.id || item.uri || 'sp'}-${index}`,
+      title: item.name || 'Unknown Track',
+      artist:
+        (item.artists || [])
+          .map((a) => a.name || '')
+          .filter(Boolean)
+          .join(', ') ||
+        item.show?.name ||
+        'Spotify',
+      album: item.album?.name || undefined,
+      coverUrl:
+        coverCandidate && coverCandidate.startsWith('https://') ? coverCandidate : undefined,
+      uri: item.uri || undefined,
+    };
+  };
+
+  const data = (await queueResp.json()) as {
+    currently_playing?: SpotifyTrackItem | null;
+    queue?: SpotifyTrackItem[];
+  };
+
+  let shuffle: boolean | undefined;
+  if (playerResp && playerResp.ok && playerResp.status !== 204) {
+    try {
+      const playerJson = (await playerResp.json()) as { shuffle_state?: boolean };
+      if (typeof playerJson.shuffle_state === 'boolean') {
+        shuffle = playerJson.shuffle_state;
+      }
+    } catch {
+      // Ignore optional player state parse error
+    }
+  }
+
+  const queue = (data.queue || [])
+    .filter((item) => Boolean(item && item.name))
+    .slice(0, 18)
+    .map((item, idx) => mapItem(item, idx));
+
+  const currentlyPlaying =
+    data.currently_playing && data.currently_playing.name
+      ? mapItem(data.currently_playing, 0)
+      : undefined;
+
+  return { currentlyPlaying, queue, shuffle };
+}
+
+export async function playPlaylistViaSpotifyWebApi(
+  sessionId: string | undefined,
+  contextUri: string,
+  preferredDeviceName: string,
+  options?: { shuffle?: boolean }
+): Promise<{ deviceName: string; shuffleApplied: boolean }> {
+  const token = await getValidSpotifyAccessToken(sessionId);
+  if (!token) {
+    throw new Error('Spotify account is not connected.');
+  }
+
+  const { deviceId: targetDeviceId, deviceName: matchedDeviceName } = await resolveSpotifyDeviceId(
+    token,
+    preferredDeviceName
+  );
+
   const query = targetDeviceId ? `?device_id=${encodeURIComponent(targetDeviceId)}` : '';
+  let shuffleApplied = false;
+
+  if (typeof options?.shuffle === 'boolean') {
+    const shuffleParams = new URLSearchParams({ state: options.shuffle ? 'true' : 'false' });
+    if (targetDeviceId) shuffleParams.set('device_id', targetDeviceId);
+    const shufResp = await fetch(
+      `https://api.spotify.com/v1/me/player/shuffle?${shuffleParams.toString()}`,
+      {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    ).catch(() => null);
+    shuffleApplied = Boolean(shufResp && (shufResp.ok || shufResp.status === 204));
+  }
+
   const playResp = await fetch(`https://api.spotify.com/v1/me/player/play${query}`, {
     method: 'PUT',
     headers: {
@@ -354,7 +635,21 @@ export async function playPlaylistViaSpotifyWebApi(
     throw new Error(`Spotify playback failed (${playResp.status}): ${errText.slice(0, 120)}`);
   }
 
-  return { deviceName: matchedDeviceName };
+  // Some Spotify Connect devices only accept shuffle after playback starts; ensure it's applied
+  if (typeof options?.shuffle === 'boolean' && !shuffleApplied) {
+    const shuffleParams = new URLSearchParams({ state: options.shuffle ? 'true' : 'false' });
+    if (targetDeviceId) shuffleParams.set('device_id', targetDeviceId);
+    const retryResp = await fetch(
+      `https://api.spotify.com/v1/me/player/shuffle?${shuffleParams.toString()}`,
+      {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    ).catch(() => null);
+    shuffleApplied = Boolean(retryResp && (retryResp.ok || retryResp.status === 204));
+  }
+
+  return { deviceName: matchedDeviceName, shuffleApplied };
 }
 
 export function normalizeSpotifyUri(input: string): { ok: true; uri: string } | { ok: false; error: string } {

@@ -10,6 +10,8 @@ interface SoloistIncomingMessage {
   status?: string;
   is_active?: boolean;
   volume?: number;
+  shuffle?: boolean;
+  shuffle_state?: boolean;
   message?: string;
   context?: {
     uri?: string;
@@ -182,6 +184,12 @@ class SoloistClient {
         (typeof item?.album === 'object' ? item?.album?.images?.[0]?.url : undefined);
 
       const playbackStatus = (msg.status || '').toLowerCase();
+      const shuffleVal =
+        typeof msg.shuffle === 'boolean'
+          ? msg.shuffle
+          : typeof msg.shuffle_state === 'boolean'
+            ? msg.shuffle_state
+            : undefined;
       if (playbackStatus === 'playing' || (eventType === 'track_changed' && msg.is_active !== false)) {
         this.status.authenticated = true;
         audioController.handleSpotifyEvent({
@@ -190,6 +198,8 @@ class SoloistClient {
           artist,
           album,
           coverUrl,
+          shuffle: shuffleVal,
+          contextUri: msg.context?.uri,
         });
       } else if (playbackStatus === 'paused') {
         audioController.handleSpotifyEvent({
@@ -198,6 +208,8 @@ class SoloistClient {
           artist,
           album,
           coverUrl,
+          shuffle: shuffleVal,
+          contextUri: msg.context?.uri,
         });
       } else if (playbackStatus === 'stopped' || msg.is_active === false) {
         audioController.handleSpotifyEvent({ event: 'stopped' });
@@ -248,6 +260,10 @@ class SoloistClient {
   public setVolume(volumePercent: number): boolean {
     const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
     return this.sendCommand({ command: 'set_volume', volume: clamped });
+  }
+
+  public setShuffle(enabled: boolean): boolean {
+    return this.sendCommand({ command: 'shuffle', enabled, state: enabled });
   }
 
   public shutdown(): void {

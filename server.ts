@@ -52,18 +52,22 @@ import {
   SPOTIFY_TOKEN_URL,
   STATE_COOKIE_NAME,
   consumeOAuthState,
+  controlSpotifyPlaybackViaWebApi,
   createOAuthState,
   deleteSpotifySession,
   fetchSpotifyProfile,
+  fetchSpotifyQueueViaWebApi,
   fetchUserSpotifyPlaylists,
   getRedirectUri,
   getSpotifyBasicAuthHeader,
   getSpotifyOAuthStatus,
+  hasConnectedSpotifyAccount,
   isSpotifyOAuthConfigured,
   normalizeSpotifyUri,
   playPlaylistViaSpotifyWebApi,
   renderOAuthCallbackHtml,
   saveSpotifySession,
+  setSpotifyShuffleViaWebApi,
 } from './server/spotifyOAuth.ts';
 import { store, type StoredTrustedDevice } from './server/store.ts';
 import {
@@ -133,6 +137,10 @@ function sanitizeReadOnlyState(state: PlaybackState): PlaybackState {
     ...state,
     streamUrl: null,
     activeAlsaDevice: 'protected',
+    queue: [],
+    history: [],
+    queueSourceNote: null,
+    channelArt: {},
     lastError: null,
   };
 }
@@ -212,8 +220,7 @@ async function startServer(): Promise<void> {
 
   app.get('/api/bootstrap', (req: Request, res: Response) => {
     const auth = getAuthStatus(req);
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const spotifyOAuth = getSpotifyOAuthStatus(sid);
+    const spotifyOAuth = getSpotifyOAuthStatus();
     const soloist = soloistClient.getStatus();
 
     const isReadOnlyDevice = auth.requireDeviceAuth && !auth.deviceTrusted && auth.role !== 'admin';
@@ -285,6 +292,7 @@ async function startServer(): Promise<void> {
       sendEvent('spotifyPlaylists', store.getSpotifyPlaylists());
       sendEvent('settings', store.getSettings());
       sendEvent('soloist', soloistClient.getStatus());
+      sendEvent('spotifyOAuth', getSpotifyOAuthStatus());
     }
 
     const unsubscribe = audioController.subscribe((eventName, payload) => {
@@ -343,7 +351,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/playback/control', requireListenerAuth, (req: Request, res: Response) => {
+  app.post('/api/playback/control', requireListenerAuth, async (req: Request, res: Response) => {
     const action = req.body?.action;
     if (
       action !== 'pause' &&
@@ -357,11 +365,22 @@ async function startServer(): Promise<void> {
     }
 
     const current = audioController.getState();
-    if (current.source === 'spotify' && soloistClient.getStatus().connected) {
-      if (action === 'pause' || action === 'stop') soloistClient.pause();
-      else if (action === 'resume') soloistClient.resume();
-      else if (action === 'next') soloistClient.next();
-      else if (action === 'prev') soloistClient.previous();
+    const settings = store.getSettings();
+
+    if (current.source === 'spotify') {
+      let dispatched = false;
+      if (soloistClient.getStatus().connected) {
+        if (action === 'pause' || action === 'stop') dispatched = soloistClient.pause();
+        else if (action === 'resume') dispatched = soloistClient.resume();
+        else if (action === 'next') dispatched = soloistClient.next();
+        else if (action === 'prev') dispatched = soloistClient.previous();
+      }
+      if (!dispatched && hasConnectedSpotifyAccount() && isTrustedRequestOrigin(req)) {
+        const webAction = action === 'stop' ? 'pause' : action;
+        await controlSpotifyPlaybackViaWebApi(undefined, webAction, settings.spotifyDeviceName).catch(
+          () => false
+        );
+      }
     }
 
     const next = audioController.controlPlayback(action);
@@ -395,7 +414,7 @@ async function startServer(): Promise<void> {
   // ---------------------------------------------------------------------------
   // Spotify OAuth 2.0 (Popup Flow for Browsing & Playing User Playlists)
   // ---------------------------------------------------------------------------
-  app.get('/api/spotify/oauth/url', requireListenerAuth, (_req: Request, res: Response) => {
+  app.get('/api/spotify/oauth/url', requireAdminAuth, (_req: Request, res: Response) => {
     const clientId = process.env['SPOTIFY_CLIENT_ID']?.trim();
     if (!clientId || !isSpotifyOAuthConfigured()) {
       res.status(500).json({
@@ -480,6 +499,7 @@ async function startServer(): Promise<void> {
         ...BASE_COOKIE_OPTIONS,
         maxAge: 7 * 24 * 60 * 60 * 1000,
       });
+      audioController.broadcast('spotifyOAuth', getSpotifyOAuthStatus());
       res.type('html').send(renderOAuthCallbackHtml(true));
     } catch (err) {
       console.error('[BORIX] Spotify OAuth callback error:', err);
@@ -487,12 +507,11 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/spotify/oauth/status', requireListenerAuth, (req: Request, res: Response) => {
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    res.json(getSpotifyOAuthStatus(sid));
+  app.get('/api/spotify/oauth/status', requireListenerAuth, (_req: Request, res: Response) => {
+    res.json(getSpotifyOAuthStatus());
   });
 
-  app.post('/api/spotify/oauth/logout', requireListenerAuth, (req: Request, res: Response) => {
+  app.post('/api/spotify/oauth/logout', requireAdminAuth, (req: Request, res: Response) => {
     if (!isTrustedRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin.' });
       return;
@@ -500,15 +519,19 @@ async function startServer(): Promise<void> {
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
     deleteSpotifySession(sid);
     res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
-    res.json({ ok: true, spotifyOAuth: getSpotifyOAuthStatus(undefined) });
+    const nextStatus = getSpotifyOAuthStatus();
+    audioController.broadcast('spotifyOAuth', nextStatus);
+    res.json({ ok: true, spotifyOAuth: nextStatus });
   });
 
-  app.get('/api/spotify/oauth/playlists', requireListenerAuth, async (req: Request, res: Response) => {
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  app.get('/api/spotify/oauth/playlists', requireListenerAuth, async (_req: Request, res: Response) => {
     try {
-      const playlists = await fetchUserSpotifyPlaylists(sid);
+      const playlists = await fetchUserSpotifyPlaylists();
       res.json({ playlists });
     } catch (err) {
+      if (!hasConnectedSpotifyAccount()) {
+        audioController.broadcast('spotifyOAuth', getSpotifyOAuthStatus());
+      }
       res.status(401).json({
         error: err instanceof Error ? err.message : 'Unable to load Spotify playlists.',
       });
@@ -523,8 +546,8 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/playlists/play', requireListenerAuth, async (req: Request, res: Response) => {
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    if (sid && !isTrustedRequestOrigin(req)) {
+    const spotifyConnected = hasConnectedSpotifyAccount();
+    if (spotifyConnected && !isTrustedRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin.' });
       return;
     }
@@ -532,10 +555,24 @@ async function startServer(): Promise<void> {
     const rawUri = sanitizeText(req.body?.uri, 256);
     const playlistName = sanitizeText(req.body?.name, 120);
     const coverUrl = sanitizeText(req.body?.coverUrl, 512);
+    const requestedShuffle =
+      typeof req.body?.shuffle === 'boolean' ? req.body.shuffle : undefined;
     const uriCheck = normalizeSpotifyUri(rawUri);
     if (!uriCheck.ok) {
       res.status(400).json({ error: uriCheck.error });
       return;
+    }
+
+    const callerSession = getValidSession(extractBearerToken(req));
+    const isAdminCaller = callerSession?.role === 'admin';
+    if (!isAdminCaller) {
+      const isSavedOrPinned = store.getSpotifyPlaylists().some((p) => p.uri === uriCheck.uri);
+      if (!isSavedOrPinned) {
+        res.status(403).json({
+          error: 'Sign in as Admin to play playlists outside Saved & Pinned Playlists.',
+        });
+        return;
+      }
     }
 
     const settings = store.getSettings();
@@ -548,14 +585,25 @@ async function startServer(): Promise<void> {
 
     // 1. Primary path on Raspberry Pi: dispatch directly to Spotify Soloist local WebSocket
     if (soloistStatus.connected) {
+      if (typeof requestedShuffle === 'boolean') {
+        soloistClient.setShuffle(requestedShuffle);
+      }
       const sent = soloistClient.playPlaylistContext(uriCheck.uri);
       if (sent) {
+        if (typeof requestedShuffle === 'boolean' && spotifyConnected) {
+          void setSpotifyShuffleViaWebApi(undefined, requestedShuffle, settings.spotifyDeviceName).catch(
+            () => false
+          );
+        }
         const nextState = audioController.handleSpotifyEvent({
           event: 'playing',
           title: playlistName || 'Spotify Playlist',
           artist: `Spotify Soloist · ${settings.spotifyDeviceName}`,
           album: uriCheck.uri,
           coverUrl: coverUrl.startsWith('https://') ? coverUrl : undefined,
+          shuffle: requestedShuffle,
+          contextUri: uriCheck.uri,
+          contextName: playlistName || undefined,
         });
         res.json({
           ok: true,
@@ -567,12 +615,13 @@ async function startServer(): Promise<void> {
     }
 
     // 2. Fallback path: dispatch via Spotify Web API targeting the BORIX Connect receiver
-    if (sid) {
+    if (spotifyConnected) {
       try {
         const result = await playPlaylistViaSpotifyWebApi(
-          sid,
+          undefined,
           uriCheck.uri,
-          settings.spotifyDeviceName
+          settings.spotifyDeviceName,
+          { shuffle: requestedShuffle }
         );
         const nextState = audioController.handleSpotifyEvent({
           event: 'playing',
@@ -580,6 +629,9 @@ async function startServer(): Promise<void> {
           artist: `Spotify · ${result.deviceName}`,
           album: uriCheck.uri,
           coverUrl: coverUrl.startsWith('https://') ? coverUrl : undefined,
+          shuffle: requestedShuffle,
+          contextUri: uriCheck.uri,
+          contextName: playlistName || undefined,
         });
         res.json({
           ok: true,
@@ -601,8 +653,128 @@ async function startServer(): Promise<void> {
 
     res.status(503).json({
       error:
-        'Spotify Soloist is not connected on this host and no Spotify OAuth session is linked. Start Soloist on your Raspberry Pi or connect your Spotify account.',
+        'Spotify Soloist is not connected on this host and no Spotify account is linked. Start Soloist on your Raspberry Pi or connect your Spotify account.',
     });
+  });
+
+  app.post('/api/spotify/shuffle', requireListenerAuth, async (req: Request, res: Response) => {
+    const spotifyConnected = hasConnectedSpotifyAccount();
+    if (spotifyConnected && !isTrustedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'enabled boolean is required.' });
+      return;
+    }
+
+    const enabled = req.body.enabled;
+    const settings = store.getSettings();
+    let dispatched = false;
+
+    if (soloistClient.getStatus().connected) {
+      dispatched = soloistClient.setShuffle(enabled);
+    }
+
+    if (spotifyConnected) {
+      const webOk = await setSpotifyShuffleViaWebApi(
+        undefined,
+        enabled,
+        settings.spotifyDeviceName
+      ).catch(() => false);
+      if (webOk) dispatched = true;
+    }
+
+    const next = audioController.setSpotifyShuffle(enabled);
+    res.json({ ok: true, dispatched, state: next });
+  });
+
+  app.get('/api/spotify/queue', requireListenerAuth, async (_req: Request, res: Response) => {
+    const current = audioController.getState();
+
+    if (!hasConnectedSpotifyAccount()) {
+      res.json({
+        connected: false,
+        queue: current.queue,
+        history: current.history,
+        note:
+          current.driverMode === 'browser' && current.queue.length > 0
+            ? current.queueSourceNote || 'Preview Spotify queue'
+            : 'Connect your Spotify account on the Spotify Connect tab to view the live Up Next queue.',
+        state: current,
+      });
+      return;
+    }
+
+    try {
+      const data = await fetchSpotifyQueueViaWebApi();
+      const next = audioController.setSpotifyQueue(data.queue, {
+        shuffle: data.shuffle,
+        note: data.queue.length > 0 ? 'Live Spotify queue' : 'Spotify queue is empty',
+        currentTrack: data.currentlyPlaying,
+      });
+      res.json({
+        connected: true,
+        queue: next.queue,
+        history: next.history,
+        shuffle: next.spotify.shuffle,
+        note: next.queueSourceNote,
+        state: next,
+      });
+    } catch (err) {
+      const stillConnected = hasConnectedSpotifyAccount();
+      if (!stillConnected) {
+        audioController.broadcast('spotifyOAuth', getSpotifyOAuthStatus());
+      }
+      res.status(200).json({
+        connected: stillConnected,
+        queue: current.queue,
+        history: current.history,
+        note:
+          err instanceof Error
+            ? err.message
+            : 'Unable to refresh Spotify queue right now.',
+        state: current,
+      });
+    }
+  });
+
+  app.post('/api/spotify/favorites/toggle', requireAdminAuth, (req: Request, res: Response) => {
+    const rawUri = sanitizeText(req.body?.uri, 256);
+    const name = sanitizeText(req.body?.name, 80);
+    const description = sanitizeText(req.body?.description, 200);
+    const rawCover = sanitizeText(req.body?.coverUrl, 512);
+    const source =
+      req.body?.source === 'backoffice' ? 'backoffice' : 'spotify_library';
+
+    const uriCheck = normalizeSpotifyUri(rawUri);
+    if (!uriCheck.ok) {
+      res.status(400).json({ error: uriCheck.error });
+      return;
+    }
+
+    let coverUrl: string | undefined;
+    if (rawCover) {
+      const coverCheck = validateExternalHttpUrl(rawCover);
+      if (!coverCheck.ok) {
+        res.status(400).json({ error: `Cover image URL: ${coverCheck.error}` });
+        return;
+      }
+      coverUrl = coverCheck.url;
+    }
+
+    const result = store.toggleSpotifyPlaylistFavoriteByUri({
+      id: `sp-${crypto.randomBytes(5).toString('hex')}`,
+      uri: uriCheck.uri,
+      name: name || 'Spotify Playlist',
+      description,
+      coverUrl,
+      source,
+    });
+
+    audioController.broadcast('spotifyPlaylists', result.spotifyPlaylists);
+    res.json(result);
   });
 
   app.post('/api/spotify/presets', requireAdminAuth, (req: Request, res: Response) => {
@@ -610,6 +782,7 @@ async function startServer(): Promise<void> {
     const description = sanitizeText(req.body?.description, 200);
     const rawUri = sanitizeText(req.body?.uri, 256);
     const rawCover = sanitizeText(req.body?.coverUrl, 512);
+    const favorite = typeof req.body?.favorite === 'boolean' ? req.body.favorite : true;
 
     if (!name) {
       res.status(400).json({ error: 'Playlist name is required.' });
@@ -638,11 +811,61 @@ async function startServer(): Promise<void> {
       uri: uriCheck.uri,
       description,
       coverUrl,
+      favorite,
+      source: 'backoffice',
     });
 
     const spotifyPlaylists = store.getSpotifyPlaylists();
     audioController.broadcast('spotifyPlaylists', spotifyPlaylists);
     res.status(201).json({ preset: created, spotifyPlaylists });
+  });
+
+  app.put('/api/spotify/presets/:id', requireAdminAuth, (req: Request, res: Response) => {
+    const id = sanitizeText(req.params.id, 80);
+    const patch: Partial<{
+      name: string;
+      description: string;
+      coverUrl: string | undefined;
+      favorite: boolean;
+    }> = {};
+
+    if (typeof req.body?.favorite === 'boolean') {
+      patch.favorite = req.body.favorite;
+    }
+    if (typeof req.body?.name === 'string') {
+      const cleaned = sanitizeText(req.body.name, 80);
+      if (!cleaned) {
+        res.status(400).json({ error: 'Playlist name cannot be empty.' });
+        return;
+      }
+      patch.name = cleaned;
+    }
+    if (typeof req.body?.description === 'string') {
+      patch.description = sanitizeText(req.body.description, 200);
+    }
+    if (req.body?.coverUrl !== undefined) {
+      const rawCover = sanitizeText(req.body.coverUrl, 512);
+      if (rawCover) {
+        const coverCheck = validateExternalHttpUrl(rawCover);
+        if (!coverCheck.ok) {
+          res.status(400).json({ error: `Cover image URL: ${coverCheck.error}` });
+          return;
+        }
+        patch.coverUrl = coverCheck.url;
+      } else {
+        patch.coverUrl = undefined;
+      }
+    }
+
+    const updated = store.updateSpotifyPlaylist(id, patch);
+    if (!updated) {
+      res.status(404).json({ error: 'Playlist preset not found.' });
+      return;
+    }
+
+    const spotifyPlaylists = store.getSpotifyPlaylists();
+    audioController.broadcast('spotifyPlaylists', spotifyPlaylists);
+    res.json({ preset: updated, spotifyPlaylists });
   });
 
   app.delete('/api/spotify/presets/:id', requireAdminAuth, (req: Request, res: Response) => {
@@ -679,6 +902,7 @@ async function startServer(): Promise<void> {
       album: sanitizeText(req.body?.album, 180) || undefined,
       coverUrl: sanitizeText(req.body?.coverUrl, 512) || undefined,
       volume: typeof req.body?.volume === 'number' ? req.body.volume : undefined,
+      shuffle: typeof req.body?.shuffle === 'boolean' ? req.body.shuffle : undefined,
     });
 
     res.json({ ok: true, state: next });
@@ -697,6 +921,34 @@ async function startServer(): Promise<void> {
         artist: 'Khruangbin',
         title: 'Time (You and I)',
         album: 'Mordechai',
+        shuffle: true,
+        queue: [
+          {
+            id: 'preview-sp-2',
+            title: "So We Won't Forget",
+            artist: 'Khruangbin',
+            album: 'Mordechai',
+          },
+          {
+            id: 'preview-sp-3',
+            title: 'Feels Like We Only Go Backwards',
+            artist: 'Tame Impala',
+            album: 'Lonerism',
+          },
+          {
+            id: 'preview-sp-4',
+            title: 'Redbone',
+            artist: 'Childish Gambino',
+            album: 'Awaken, My Love!',
+          },
+          {
+            id: 'preview-sp-5',
+            title: 'White Ferrari',
+            artist: 'Frank Ocean',
+            album: 'Blonde',
+          },
+        ],
+        queueSourceNote: 'Preview Spotify queue',
       });
       res.json({ state: next });
       return;
@@ -1346,6 +1598,16 @@ async function startServer(): Promise<void> {
       homepageUrl = homeCheck.url;
     }
 
+    let thumbnailUrl: string | undefined;
+    if (req.body?.thumbnailUrl && String(req.body.thumbnailUrl).trim().length > 0) {
+      const thumbCheck = validateExternalHttpUrl(req.body.thumbnailUrl);
+      if (!thumbCheck.ok) {
+        res.status(400).json({ error: `Thumbnail URL: ${thumbCheck.error}` });
+        return;
+      }
+      thumbnailUrl = thumbCheck.url;
+    }
+
     const rpChannelRaw = req.body?.rpChannel;
     const rpChannel =
       typeof rpChannelRaw === 'number' && Number.isInteger(rpChannelRaw) && rpChannelRaw >= 0 && rpChannelRaw <= 5
@@ -1361,6 +1623,7 @@ async function startServer(): Promise<void> {
       genre,
       description,
       homepageUrl,
+      thumbnailUrl,
       rpChannel,
       favorite,
     });
@@ -1418,6 +1681,17 @@ async function startServer(): Promise<void> {
       homepageUrl = homeCheck.url;
     }
 
+    let thumbnailUrl: string | undefined;
+    const rawThumb = req.body?.thumbnailUrl !== undefined ? req.body.thumbnailUrl : existing.thumbnailUrl;
+    if (rawThumb && String(rawThumb).trim().length > 0) {
+      const thumbCheck = validateExternalHttpUrl(String(rawThumb));
+      if (!thumbCheck.ok) {
+        res.status(400).json({ error: `Thumbnail URL: ${thumbCheck.error}` });
+        return;
+      }
+      thumbnailUrl = thumbCheck.url;
+    }
+
     const rpChannelRaw = req.body?.rpChannel !== undefined ? req.body.rpChannel : existing.rpChannel;
     const rpChannel =
       typeof rpChannelRaw === 'number' && Number.isInteger(rpChannelRaw) && rpChannelRaw >= 0 && rpChannelRaw <= 5
@@ -1432,6 +1706,7 @@ async function startServer(): Promise<void> {
       genre,
       description,
       homepageUrl,
+      thumbnailUrl,
       rpChannel,
       favorite,
     });

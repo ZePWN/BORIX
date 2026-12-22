@@ -1,18 +1,33 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
   Disc3,
   ExternalLink,
+  ListMusic,
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Search,
+  Shuffle,
   SkipBack,
   SkipForward,
   Smartphone,
   Square,
   Star,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import type { AudioSettings, PlaybackState, Station, StreamQuality } from '../shared/types';
+import type {
+  AudioSettings,
+  PlaybackState,
+  QueueTrack,
+  SpotifyOAuthStatus,
+  SpotifyPlaylistPreset,
+  Station,
+  StreamQuality,
+} from '../shared/types';
 import { VfdSpectrum } from './VfdSpectrum';
 import { RotaryVolumeKnob } from './RotaryVolumeKnob';
 
@@ -20,64 +35,176 @@ const FALLBACK_ARTWORK = '/src/assets/images/analog_radio_artwork_1797887791771.
 
 interface TunerViewProps {
   stations: Station[];
+  spotifyPlaylists: SpotifyPlaylistPreset[];
+  spotifyOAuth: SpotifyOAuthStatus;
   state: PlaybackState;
   settings: AudioSettings;
   browserAudioNeedsGesture: boolean;
   onUnlockBrowserAudio: () => void;
   onSelectStation: (stationId: string) => void;
+  onPlaySpotifyPlaylist: (
+    playlist: SpotifyPlaylistPreset,
+    options?: { shuffle?: boolean }
+  ) => Promise<void> | void;
+  onToggleShuffle: (enabled: boolean) => void;
+  onRefreshSpotifyQueue: () => Promise<void> | void;
   onControl: (action: 'pause' | 'resume' | 'stop' | 'next' | 'prev') => void;
   onVolumeChange: (volume: number) => void;
   onToggleMute: () => void;
   onQualityChange: (quality: StreamQuality) => void;
   canAccessBackOffice: boolean;
   onOpenBackOffice: () => void;
+  onOpenSpotify: () => void;
   lockScreenEnabled: boolean;
   lockScreenSupported: boolean;
   onToggleLockScreen: () => void;
 }
 
+type CombinedRow =
+  | { kind: 'station'; station: Station; resolvedThumb?: string }
+  | { kind: 'playlist'; playlist: SpotifyPlaylistPreset; resolvedThumb?: string };
+
 export const TunerView: React.FC<TunerViewProps> = ({
   stations,
+  spotifyPlaylists,
+  spotifyOAuth,
   state,
   settings,
   browserAudioNeedsGesture,
   onUnlockBrowserAudio,
   onSelectStation,
+  onPlaySpotifyPlaylist,
+  onToggleShuffle,
+  onRefreshSpotifyQueue,
   onControl,
   onVolumeChange,
   onToggleMute,
   onQualityChange,
   canAccessBackOffice,
   onOpenBackOffice,
+  onOpenSpotify,
   lockScreenEnabled,
   lockScreenSupported,
   onToggleLockScreen,
 }) => {
-  const [filterMode, setFilterMode] = useState<'all' | 'favorites'>('all');
+  // Favorites is the default Stations view
+  const [filterMode, setFilterMode] = useState<'favorites' | 'all'>('favorites');
   const [searchQuery, setSearchQuery] = useState('');
   const [artworkFailed, setArtworkFailed] = useState<string | null>(null);
+  const [failedThumbs, setFailedThumbs] = useState<Record<string, true>>({});
+  const [playlistLaunchingUri, setPlaylistLaunchingUri] = useState<string | null>(null);
+
+  // Collapsible Master Volume revealing compact slider + live Queue (Up Next / Previous)
+  const [volumeCollapsed, setVolumeCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('borix_volume_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [queueTab, setQueueTab] = useState<'up_next' | 'previous'>('up_next');
+  const [refreshingQueue, setRefreshingQueue] = useState(false);
+
+  const toggleVolumeCollapsed = () => {
+    setVolumeCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('borix_volume_collapsed', String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const markThumbFailed = (url: string) => {
+    setFailedThumbs((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
 
   const activeStation = useMemo(
     () => stations.find((s) => s.id === state.stationId) ?? null,
     [stations, state.stationId]
   );
 
-  const filteredStations = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return stations.filter((station) => {
-      if (filterMode === 'favorites' && !station.favorite) return false;
-      if (!q) return true;
-      return (
-        station.name.toLowerCase().includes(q) ||
-        station.genre.toLowerCase().includes(q) ||
-        station.description.toLowerCase().includes(q)
-      );
-    });
-  }, [stations, filterMode, searchQuery]);
-
   const isPlaying = state.status === 'playing';
   const isSpotify = state.source === 'spotify';
   const supportsFlac = Boolean(activeStation?.flacStreamUrl) && !isSpotify;
+  const shuffleEnabled = Boolean(state.spotify.shuffle);
+
+  // Auto-refresh Spotify queue when Spotify is active and volume is collapsed to show Queue
+  useEffect(() => {
+    if (!isSpotify || !spotifyOAuth.connected) return;
+    void onRefreshSpotifyQueue();
+  }, [
+    isSpotify,
+    spotifyOAuth.connected,
+    volumeCollapsed,
+    state.track?.title,
+    state.spotify.contextUri,
+    onRefreshSpotifyQueue,
+  ]);
+
+  const favoriteCount = useMemo(() => {
+    const favStations = stations.filter((s) => s.favorite).length;
+    const favPlaylists = spotifyPlaylists.filter((p) => p.favorite).length;
+    return favStations + favPlaylists;
+  }, [stations, spotifyPlaylists]);
+
+  const totalItemsCount = stations.length + spotifyPlaylists.length;
+
+  const combinedRows = useMemo<CombinedRow[]>(() => {
+    const q = searchQuery.trim().toLowerCase();
+
+    const stationRows: CombinedRow[] = stations
+      .filter((station) => {
+        if (filterMode === 'favorites' && !station.favorite) return false;
+        if (!q) return true;
+        return (
+          station.name.toLowerCase().includes(q) ||
+          station.genre.toLowerCase().includes(q) ||
+          station.description.toLowerCase().includes(q)
+        );
+      })
+      .map((station) => {
+        const rpArt =
+          station.rpChannel !== null && station.rpChannel !== undefined
+            ? state.channelArt?.[station.rpChannel]
+            : undefined;
+        const activeCover =
+          state.source === 'radio' && state.stationId === station.id
+            ? state.track?.coverUrl
+            : undefined;
+        const resolvedThumb = station.thumbnailUrl || activeCover || rpArt;
+        return { kind: 'station', station, resolvedThumb };
+      });
+
+    const playlistRows: CombinedRow[] = spotifyPlaylists
+      .filter((playlist) => {
+        if (filterMode === 'favorites' && !playlist.favorite) return false;
+        if (!q) return true;
+        return (
+          playlist.name.toLowerCase().includes(q) ||
+          playlist.description.toLowerCase().includes(q) ||
+          'spotify playlist'.includes(q)
+        );
+      })
+      .map((playlist) => ({
+        kind: 'playlist',
+        playlist,
+        resolvedThumb: playlist.coverUrl,
+      }));
+
+    return [...stationRows, ...playlistRows];
+  }, [
+    stations,
+    spotifyPlaylists,
+    filterMode,
+    searchQuery,
+    state.channelArt,
+    state.source,
+    state.stationId,
+    state.track?.coverUrl,
+  ]);
 
   const liveCoverUrl =
     state.track?.coverUrl && artworkFailed !== state.track.coverUrl
@@ -100,9 +227,18 @@ export const TunerView: React.FC<TunerViewProps> = ({
       `Casting to ${settings.spotifyDeviceName}`
     : state.track?.artist && state.track.artist !== activeStation?.name
       ? [state.track.artist, state.track.album, state.track.year].filter(Boolean).join(' · ')
-      : activeStation?.description || 'Choose a station below to begin streaming.';
+      : activeStation?.description || 'Choose a station or favorited playlist below to begin streaming.';
 
   const trackSeed = `${state.source}:${state.stationId ?? ''}:${state.track?.title ?? ''}:${state.track?.artist ?? ''}`;
+
+  const clampedVol = Math.max(0, Math.min(settings.maxVolume, state.volume));
+  const dbLabel =
+    state.muted || clampedVol === 0
+      ? '-∞ dB'
+      : `${(20 * Math.log10(Math.max(0.01, clampedVol / 100))).toFixed(1)} dB`;
+
+  const queueItems: QueueTrack[] = state.queue || [];
+  const historyItems: QueueTrack[] = state.history || [];
 
   const handlePrimaryPlayToggle = () => {
     if (isPlaying) {
@@ -113,6 +249,28 @@ export const TunerView: React.FC<TunerViewProps> = ({
       onControl('resume');
     }
   };
+
+  const handleLaunchFavoritePlaylist = async (playlist: SpotifyPlaylistPreset) => {
+    setPlaylistLaunchingUri(playlist.uri);
+    try {
+      // Shuffle is enabled by default when playing Playlists from Favorites
+      await onPlaySpotifyPlaylist(playlist, { shuffle: true });
+    } finally {
+      setPlaylistLaunchingUri(null);
+    }
+  };
+
+  const handleManualQueueRefresh = async () => {
+    if (!isSpotify) return;
+    setRefreshingQueue(true);
+    try {
+      await onRefreshSpotifyQueue();
+    } finally {
+      setRefreshingQueue(false);
+    }
+  };
+
+  const activeQueueList = queueTab === 'up_next' ? queueItems : historyItems;
 
   return (
     <div className="space-y-6">
@@ -161,7 +319,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B6257] dark:text-[#A89F92]">
                   <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
                     {isSpotify
-                      ? 'Spotify Connect'
+                      ? state.spotify.contextName || 'Spotify Connect'
                       : activeStation
                         ? activeStation.name
                         : 'BORIX Receiver'}
@@ -170,6 +328,12 @@ export const TunerView: React.FC<TunerViewProps> = ({
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">{state.track.bitrateLabel}</span>
+                    </>
+                  )}
+                  {isSpotify && shuffleEnabled && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono text-amber-700 dark:text-amber-400">Shuffle On</span>
                     </>
                   )}
                 </div>
@@ -222,12 +386,12 @@ export const TunerView: React.FC<TunerViewProps> = ({
 
         {/* Bottom Head-Unit Transport & Quality Bar */}
         <div className="pt-5 border-t border-[#EAE4D8] dark:border-[#2A2520] flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               onClick={() => onControl('prev')}
-              disabled={stations.length < 2 || isSpotify}
-              aria-label="Previous station"
+              disabled={!isSpotify && stations.length < 2}
+              aria-label={isSpotify ? 'Previous track' : 'Previous station'}
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
               <SkipBack className="w-4 h-4" />
@@ -256,12 +420,30 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={() => onControl('next')}
-              disabled={stations.length < 2 || isSpotify}
-              aria-label="Next station"
+              disabled={!isSpotify && stations.length < 2}
+              aria-label={isSpotify ? 'Next track' : 'Next station'}
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
               <SkipForward className="w-4 h-4" />
             </button>
+
+            {/* Spotify Shuffle Toggle */}
+            {isSpotify && (
+              <button
+                type="button"
+                onClick={() => onToggleShuffle(!shuffleEnabled)}
+                aria-pressed={shuffleEnabled}
+                aria-label={shuffleEnabled ? 'Turn shuffle off' : 'Turn shuffle on'}
+                className={`h-11 px-3.5 rounded-lg border text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  shuffleEnabled
+                    ? 'border-amber-600/60 dark:border-amber-400/60 bg-amber-600/12 dark:bg-amber-400/15 text-amber-800 dark:text-amber-300'
+                    : 'border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#5E564C] dark:text-[#A99F91] hover:text-[#1C1917] dark:hover:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60'
+                }`}
+              >
+                <Shuffle className="w-4 h-4" />
+                <span>{shuffleEnabled ? 'Shuffle: On' : 'Shuffle'}</span>
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
@@ -324,11 +506,11 @@ export const TunerView: React.FC<TunerViewProps> = ({
         </div>
       </section>
 
-      {/* LOWER DECK: Radio Stations (Left 7 Cols) + Master Volume (Right 5 Cols) */}
+      {/* LOWER DECK: Stations & Favorites (Left 7 Cols) + Collapsible Master Volume & Queue (Right 5 Cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Left 7 Columns: Radio Stations */}
+        {/* Left 7 Columns: Radio Stations & Favorited Spotify Playlists */}
         <section
-          aria-label="Radio Stations"
+          aria-label="Stations and Favorited Spotify Playlists"
           className="lg:col-span-7 rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 flex flex-col"
         >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-[#EAE4D8] dark:border-[#2A2520]">
@@ -337,7 +519,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
                 Stations
               </h2>
               <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
-                Click any station to tune immediately
+                {filterMode === 'favorites'
+                  ? 'Starred radio stations and Spotify playlists (playlists play shuffled)'
+                  : 'Click any station or playlist to tune immediately'}
               </p>
             </div>
 
@@ -349,25 +533,14 @@ export const TunerView: React.FC<TunerViewProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter stations..."
-                  aria-label="Filter stations"
+                  placeholder="Filter favorites..."
+                  aria-label="Filter stations and playlists"
                   className="h-9 pl-9 pr-3 w-44 sm:w-48 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] text-sm text-[#1C1917] dark:text-[#F5F1EA] placeholder:text-[#887F73] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
                 />
               </div>
 
-              {/* Segmented All / Favorites filter */}
+              {/* Segmented Favorites (Default) / All filter */}
               <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F1ECE2] dark:bg-[#141210] border border-[#E3DDD2] dark:border-[#2C2722]">
-                <button
-                  type="button"
-                  onClick={() => setFilterMode('all')}
-                  className={`px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                    filterMode === 'all'
-                      ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
-                      : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
-                  }`}
-                >
-                  All ({stations.length})
-                </button>
                 <button
                   type="button"
                   onClick={() => setFilterMode('favorites')}
@@ -377,63 +550,211 @@ export const TunerView: React.FC<TunerViewProps> = ({
                       : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
                   }`}
                 >
-                  Favorites
+                  Favorites ({favoriteCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilterMode('all')}
+                  className={`px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    filterMode === 'all'
+                      ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
+                      : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+                  }`}
+                >
+                  All ({totalItemsCount})
                 </button>
               </div>
             </div>
           </div>
 
-          {filteredStations.length === 0 ? (
+          {combinedRows.length === 0 ? (
             <div className="flex-1 py-12 flex flex-col items-center justify-center text-center space-y-3">
               <Radio className="w-7 h-7 text-[#8A8074] dark:text-[#786F64]" />
               <p className="text-sm text-[#5E564C] dark:text-[#A99F91]">
-                {stations.length === 0
-                  ? 'No radio stations configured yet.'
-                  : 'No stations match your current filter.'}
+                {totalItemsCount === 0
+                  ? 'No radio stations or playlists configured yet.'
+                  : filterMode === 'favorites' && !searchQuery.trim()
+                    ? 'No stations or Spotify playlists are starred as Favorites yet.'
+                    : 'No stations or playlists match your current filter.'}
               </p>
-              {stations.length === 0 && canAccessBackOffice && (
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                {filterMode === 'favorites' && totalItemsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setFilterMode('all')}
+                    className="px-4 py-2 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] cursor-pointer"
+                  >
+                    Show All Stations
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={onOpenBackOffice}
-                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+                  onClick={onOpenSpotify}
+                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold cursor-pointer"
                 >
-                  Add Stations in Back-Office
+                  Star Spotify Playlists
                 </button>
-              )}
+                {stations.length === 0 && canAccessBackOffice && (
+                  <button
+                    type="button"
+                    onClick={onOpenBackOffice}
+                    className="px-4 py-2 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] cursor-pointer"
+                  >
+                    Add Stations in Back-Office
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="divide-y divide-[#EAE4D8] dark:divide-[#28231E] flex-1">
-              {filteredStations.map((station, index) => {
-                const isSelected = state.source === 'radio' && state.stationId === station.id;
-                const isStationPlaying = isSelected && state.status === 'playing';
+              {combinedRows.map((row) => {
+                if (row.kind === 'station') {
+                  const { station, resolvedThumb } = row;
+                  const isSelected = state.source === 'radio' && state.stationId === station.id;
+                  const isStationPlaying = isSelected && state.status === 'playing';
+                  const showThumb = Boolean(resolvedThumb && !failedThumbs[resolvedThumb]);
+
+                  return (
+                    <button
+                      key={`st-${station.id}`}
+                      type="button"
+                      onClick={() => onSelectStation(station.id)}
+                      className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#F8F3E8] dark:bg-[#241F19]'
+                          : 'hover:bg-[#F7F4EE] dark:hover:bg-[#211D19]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        {/* Station Thumbnail */}
+                        <div className="w-11 h-11 rounded-lg overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
+                          {showThumb && resolvedThumb ? (
+                            <img
+                              src={resolvedThumb}
+                              alt={station.name}
+                              referrerPolicy="no-referrer"
+                              onError={() => markThumbFailed(resolvedThumb)}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <Radio
+                              className={`w-4 h-4 ${
+                                isSelected
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-[#7A7165] dark:text-[#8E8477]'
+                              }`}
+                            />
+                          )}
+                        </div>
+
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-sm text-[#1C1917] dark:text-[#F5F1EA] truncate">
+                              {station.name}
+                            </span>
+                            {station.favorite && (
+                              <Star
+                                aria-label="Favorite"
+                                className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 fill-amber-600 dark:fill-amber-400 shrink-0"
+                              />
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-[#6B6257] dark:text-[#A1978A]">
+                            <span>{station.genre}</span>
+                            {station.flacStreamUrl && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono">FLAC</span>
+                              </>
+                            )}
+                            {station.rpChannel !== null && station.rpChannel !== undefined && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Up Next</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span
+                          className={`text-xs font-medium whitespace-nowrap ${
+                            isStationPlaying
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : isSelected
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-[#7A7165] dark:text-[#8E8477]'
+                          }`}
+                        >
+                          {isStationPlaying ? 'Playing' : isSelected ? 'Paused' : 'Play'}
+                        </span>
+                        <span
+                          className={`w-9 h-9 rounded-lg flex items-center justify-center border transition-colors ${
+                            isStationPlaying
+                              ? 'border-amber-600/50 bg-amber-600 text-white dark:bg-amber-500 dark:text-[#141210]'
+                              : 'border-[#DFD8CA] dark:border-[#322C26] text-[#4E473E] dark:text-[#B8AFA3]'
+                          }`}
+                        >
+                          {isStationPlaying ? (
+                            <Disc3 className="w-4 h-4" />
+                          ) : (
+                            <Play className="w-4 h-4" />
+                          )}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                }
+
+                // Spotify Playlist Row
+                const { playlist, resolvedThumb } = row;
+                const isSelected =
+                  state.source === 'spotify' && state.spotify.contextUri === playlist.uri;
+                const isPlaylistPlaying = isSelected && state.status === 'playing';
+                const isLaunching = playlistLaunchingUri === playlist.uri;
+                const showThumb = Boolean(resolvedThumb && !failedThumbs[resolvedThumb]);
+
                 return (
                   <button
-                    key={station.id}
+                    key={`sp-${playlist.id}`}
                     type="button"
-                    onClick={() => onSelectStation(station.id)}
-                    className={`w-full text-left py-4 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors cursor-pointer ${
+                    disabled={isLaunching}
+                    onClick={() => void handleLaunchFavoritePlaylist(playlist)}
+                    className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors cursor-pointer disabled:opacity-60 ${
                       isSelected
                         ? 'bg-[#F8F3E8] dark:bg-[#241F19]'
                         : 'hover:bg-[#F7F4EE] dark:hover:bg-[#211D19]'
                     }`}
                   >
                     <div className="flex items-center gap-3.5 min-w-0">
-                      <span
-                        className={`w-7 shrink-0 font-mono tabular-nums text-xs font-semibold ${
-                          isSelected
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-[#847A6E] dark:text-[#7B7267]'
-                        }`}
-                      >
-                        {String(index + 1).padStart(2, '0')}
-                      </span>
+                      {/* Spotify Playlist Cover Thumbnail */}
+                      <div className="w-11 h-11 rounded-lg overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
+                        {showThumb && resolvedThumb ? (
+                          <img
+                            src={resolvedThumb}
+                            alt={playlist.name}
+                            referrerPolicy="no-referrer"
+                            onError={() => markThumbFailed(resolvedThumb)}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <ListMusic
+                            className={`w-4 h-4 ${
+                              isSelected
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          />
+                        )}
+                      </div>
 
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-sm text-[#1C1917] dark:text-[#F5F1EA] truncate">
-                            {station.name}
+                            {playlist.name}
                           </span>
-                          {station.favorite && (
+                          {playlist.favorite && (
                             <Star
                               aria-label="Favorite"
                               className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 fill-amber-600 dark:fill-amber-400 shrink-0"
@@ -441,17 +762,15 @@ export const TunerView: React.FC<TunerViewProps> = ({
                           )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-[#6B6257] dark:text-[#A1978A]">
-                          <span>{station.genre}</span>
-                          {station.flacStreamUrl && (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                            Spotify Playlist
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>Shuffle</span>
+                          {playlist.description && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span className="font-mono">FLAC</span>
-                            </>
-                          )}
-                          {station.rpChannel !== null && station.rpChannel !== undefined && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>Live Track Info</span>
+                              <span className="truncate max-w-[200px]">{playlist.description}</span>
                             </>
                           )}
                         </div>
@@ -461,26 +780,32 @@ export const TunerView: React.FC<TunerViewProps> = ({
                     <div className="flex items-center gap-3 shrink-0">
                       <span
                         className={`text-xs font-medium whitespace-nowrap ${
-                          isStationPlaying
+                          isPlaylistPlaying
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : isSelected
                               ? 'text-amber-700 dark:text-amber-400'
                               : 'text-[#7A7165] dark:text-[#8E8477]'
                         }`}
                       >
-                        {isStationPlaying ? 'Playing' : isSelected ? 'Paused' : 'Play'}
+                        {isLaunching
+                          ? 'Starting...'
+                          : isPlaylistPlaying
+                            ? 'Playing'
+                            : isSelected
+                              ? 'Paused'
+                              : 'Shuffle'}
                       </span>
                       <span
                         className={`w-9 h-9 rounded-lg flex items-center justify-center border transition-colors ${
-                          isStationPlaying
+                          isPlaylistPlaying
                             ? 'border-amber-600/50 bg-amber-600 text-white dark:bg-amber-500 dark:text-[#141210]'
                             : 'border-[#DFD8CA] dark:border-[#322C26] text-[#4E473E] dark:text-[#B8AFA3]'
                         }`}
                       >
-                        {isStationPlaying ? (
+                        {isPlaylistPlaying ? (
                           <Disc3 className="w-4 h-4" />
                         ) : (
-                          <Play className="w-4 h-4" />
+                          <Shuffle className="w-4 h-4" />
                         )}
                       </span>
                     </div>
@@ -491,52 +816,234 @@ export const TunerView: React.FC<TunerViewProps> = ({
           )}
         </section>
 
-        {/* Right 5 Columns: Master Volume */}
+        {/* Right 5 Columns: Collapsible Master Volume + Live Queue (Up Next & Previous) */}
         <section
-          aria-label="Master Volume and Audio Output"
+          aria-label="Master Volume and Playback Queue"
           className="lg:col-span-5 rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between gap-2 pb-4 border-b border-[#EAE4D8] dark:border-[#2A2520]">
-            <div>
+          {/* Card Header with Collapse/Expand Button */}
+          <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#EAE4D8] dark:border-[#2A2520]">
+            <div className="min-w-0">
               <h2 className="font-display text-lg font-bold text-[#1C1917] dark:text-[#F5F1EA]">
                 Master Volume
               </h2>
-              <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
-                Drag dial, scroll wheel, or use fine steps
-              </p>
+              {!volumeCollapsed && (
+                <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
+                  Drag dial, scroll wheel, or use fine steps
+                </p>
+              )}
             </div>
-            <span className="text-xs font-mono tabular-nums text-[#6B6257] dark:text-[#A1978A]">
-              {state.driverMode === 'alsa' ? 'Pi ALSA' : 'Preview Audio'}
-            </span>
+
+            <button
+              type="button"
+              onClick={toggleVolumeCollapsed}
+              aria-expanded={!volumeCollapsed}
+              className="h-8 px-2.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+            >
+              {volumeCollapsed ? (
+                <>
+                  <ChevronDown className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                  <span>Show Dial</span>
+                </>
+              ) : (
+                <>
+                  <ChevronUp className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                  <span>
+                    Queue{queueItems.length > 0 ? ` (${queueItems.length})` : ''}
+                  </span>
+                </>
+              )}
+            </button>
           </div>
 
-          <div className="py-6 flex items-center justify-center">
-            <RotaryVolumeKnob
-              volume={state.volume}
-              maxVolume={settings.maxVolume}
-              muted={state.muted}
-              onChangeVolume={onVolumeChange}
-              onToggleMute={onToggleMute}
-            />
-          </div>
+          {!volumeCollapsed ? (
+            <>
+              {/* Expanded Rotary Dial View */}
+              <div className="py-6 flex items-center justify-center">
+                <RotaryVolumeKnob
+                  volume={state.volume}
+                  maxVolume={settings.maxVolume}
+                  muted={state.muted}
+                  onChangeVolume={onVolumeChange}
+                  onToggleMute={onToggleMute}
+                />
+              </div>
 
-          <div className="pt-4 border-t border-[#EAE4D8] dark:border-[#2A2520] flex items-center justify-between gap-3 text-xs">
-            <div className="min-w-0">
-              <span className="text-[#6B6257] dark:text-[#A1978A]">Output Target</span>
-              <p className="font-medium text-[#1C1917] dark:text-[#F5F1EA] truncate mt-0.5">
-                {outputLabel}
-              </p>
+              <div className="pt-4 border-t border-[#EAE4D8] dark:border-[#2A2520] flex items-center justify-between gap-3 text-xs">
+                <div className="min-w-0">
+                  <span className="text-[#6B6257] dark:text-[#A1978A]">Output Target</span>
+                  <p className="font-medium text-[#1C1917] dark:text-[#F5F1EA] truncate mt-0.5">
+                    {outputLabel} · {state.driverMode === 'alsa' ? 'Pi Audio' : 'Preview'}
+                  </p>
+                </div>
+                {canAccessBackOffice && (
+                  <button
+                    type="button"
+                    onClick={onOpenBackOffice}
+                    className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Configure Output
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            /* Collapsed View: Compact Volume Slider + Queue (Up Next & Previous) Underneath */
+            <div className="flex-1 flex flex-col pt-4 space-y-5">
+              {/* Compact Volume Slider */}
+              <div className="space-y-2">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={onToggleMute}
+                    aria-label={state.muted ? 'Unmute' : 'Mute'}
+                    className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                      state.muted
+                        ? 'border-amber-600/50 bg-amber-600/10 text-amber-800 dark:text-amber-300'
+                        : 'border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60'
+                    }`}
+                  >
+                    {state.muted ? (
+                      <VolumeX className="w-4 h-4" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  <input
+                    type="range"
+                    min={0}
+                    max={settings.maxVolume}
+                    value={state.muted ? 0 : clampedVol}
+                    onChange={(e) => onVolumeChange(Number(e.target.value))}
+                    aria-label="Master Volume slider"
+                    className="flex-1 accent-amber-600 dark:accent-amber-400 cursor-pointer"
+                  />
+
+                  <span className="w-12 text-right font-mono tabular-nums text-xs font-semibold text-[#1C1917] dark:text-[#F5F1EA] shrink-0">
+                    {state.muted ? 'MUTE' : `${clampedVol}%`}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#6B6257] dark:text-[#9A9083]">
+                  <span>{outputLabel}</span>
+                  <span>{dbLabel}</span>
+                </div>
+              </div>
+
+              {/* Queue (Up Next & Previous) Underneath */}
+              <div className="flex-1 flex flex-col pt-4 border-t border-[#EAE4D8] dark:border-[#2A2520] space-y-3 min-h-[260px]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F1ECE2] dark:bg-[#141210] border border-[#E3DDD2] dark:border-[#2C2722]">
+                    <button
+                      type="button"
+                      onClick={() => setQueueTab('up_next')}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        queueTab === 'up_next'
+                          ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
+                          : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+                      }`}
+                    >
+                      Up Next ({queueItems.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueTab('previous')}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        queueTab === 'previous'
+                          ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
+                          : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+                      }`}
+                    >
+                      Previous ({historyItems.length})
+                    </button>
+                  </div>
+
+                  {isSpotify && (
+                    <button
+                      type="button"
+                      onClick={() => void handleManualQueueRefresh()}
+                      disabled={refreshingQueue}
+                      aria-label="Refresh Spotify queue"
+                      className="w-8 h-8 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] flex items-center justify-center text-[#5E564C] dark:text-[#A89F92] hover:text-[#1C1917] dark:hover:text-[#F5F1EA] cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${refreshingQueue ? 'animate-spin' : ''}`}
+                      />
+                    </button>
+                  )}
+                </div>
+
+                {activeQueueList.length === 0 ? (
+                  <div className="flex-1 flex flex-col items-center justify-center text-center py-6 px-3 space-y-2">
+                    <ListMusic className="w-6 h-6 text-[#8A8074] dark:text-[#786F64]" />
+                    <p className="text-xs text-[#6B6257] dark:text-[#A1978A] leading-relaxed max-w-xs">
+                      {state.source === 'idle'
+                        ? 'Play a Radio Paradise channel or Spotify playlist to view Up Next and Previous tracks.'
+                        : queueTab === 'up_next'
+                          ? state.queueSourceNote ||
+                            (isSpotify && !spotifyOAuth.connected
+                              ? 'Connect your Spotify account on the Spotify tab to load the live Up Next queue.'
+                              : 'No upcoming tracks reported for this stream.')
+                          : 'Previously played tracks will appear here as songs change.'}
+                    </p>
+                    {isSpotify && !spotifyOAuth.connected && queueTab === 'up_next' && (
+                      <button
+                        type="button"
+                        onClick={onOpenSpotify}
+                        className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                      >
+                        Connect Spotify Account
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#EAE4D8] dark:divide-[#28231E] max-h-[300px] overflow-y-auto pr-1">
+                    {activeQueueList.map((item, idx) => {
+                      const showCover = Boolean(item.coverUrl && !failedThumbs[item.coverUrl]);
+                      return (
+                        <div
+                          key={`${queueTab}-${item.id}-${idx}`}
+                          className="py-2.5 flex items-center gap-3"
+                        >
+                          <span className="w-5 shrink-0 font-mono tabular-nums text-[11px] text-[#847A6E] dark:text-[#7B7267]">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <div className="w-9 h-9 rounded-md overflow-hidden border border-[#DFD8CA] dark:border-[#322C26] bg-[#EAE4D8] dark:bg-[#141210] shrink-0 flex items-center justify-center">
+                            {showCover && item.coverUrl ? (
+                              <img
+                                src={item.coverUrl}
+                                alt={item.title}
+                                referrerPolicy="no-referrer"
+                                onError={() => markThumbFailed(item.coverUrl!)}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <Disc3 className="w-3.5 h-3.5 text-[#8A8074] dark:text-[#786F64]" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F1EA] truncate">
+                              {item.title}
+                            </p>
+                            <p className="text-[11px] text-[#6B6257] dark:text-[#A1978A] truncate">
+                              {item.artist}
+                              {item.album ? ` · ${item.album}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {state.queueSourceNote && activeQueueList.length > 0 && (
+                  <p className="text-[11px] font-mono text-[#7A7165] dark:text-[#8E8477] pt-1">
+                    {state.queueSourceNote}
+                  </p>
+                )}
+              </div>
             </div>
-            {canAccessBackOffice && (
-              <button
-                type="button"
-                onClick={onOpenBackOffice}
-                className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Configure Output
-              </button>
-            )}
-          </div>
+          )}
         </section>
       </div>
     </div>

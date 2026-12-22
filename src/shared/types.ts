@@ -17,6 +17,7 @@ export interface Station {
   genre: string;
   description: string;
   homepageUrl?: string;
+  thumbnailUrl?: string;
   rpChannel?: number | null;
   favorite: boolean;
   sortOrder: number;
@@ -43,6 +44,16 @@ export interface TrackMetadata {
   updatedAt: string;
 }
 
+export interface QueueTrack {
+  id: string;
+  title: string;
+  artist: string;
+  album?: string;
+  coverUrl?: string;
+  uri?: string;
+  playedAt?: string;
+}
+
 export interface SpotifySessionInfo {
   connected: boolean;
   deviceName: string;
@@ -51,6 +62,9 @@ export interface SpotifySessionInfo {
   title?: string;
   album?: string;
   coverUrl?: string;
+  shuffle?: boolean;
+  contextUri?: string;
+  contextName?: string;
   lastEventAt?: string;
 }
 
@@ -66,6 +80,10 @@ export interface PlaybackState {
   activeAlsaDevice: string;
   track: TrackMetadata | null;
   spotify: SpotifySessionInfo;
+  queue: QueueTrack[];
+  history: QueueTrack[];
+  queueSourceNote?: string | null;
+  channelArt?: Record<number, string>;
   lastError: string | null;
   updatedAt: string;
 }
@@ -121,6 +139,8 @@ export interface SpotifyPlaylistPreset {
   uri: string;
   description: string;
   coverUrl?: string;
+  favorite: boolean;
+  source?: 'backoffice' | 'spotify_library';
   createdAt: string;
 }
 
