@@ -32,20 +32,18 @@
 
 ## Quick Start from GitHub Releases (Recommended for Raspberry Pi)
 
-Build the Docker images on your laptop/workstation, attach the `.tar.gz` image archives + `install.sh` to a GitHub Release, and run the interactive installer on your Raspberry Pi (no local building on the Pi):
+Every push to `main`/`master` (or any `v*` tag) automatically triggers the GitHub Actions workflow (`.github/workflows/build-images.yml`), which cross-builds multi-architecture Docker images (`linux/arm64`, `linux/arm/v7`, `linux/amd64`) for **BORIX** and **BORIX Soloist**, pushes them to **GitHub Container Registry (GHCR)** (`ghcr.io/<owner>/borix` and `ghcr.io/<owner>/borix-soloist`), and publishes a new **GitHub Release** with prebuilt `.tar.gz` archives and `install.sh` — so your Raspberry Pi never has to build locally.
 
-### On your laptop (cross-build & export release archives)
-
-```bash
-# Example for 64-bit Raspberry Pi OS (use linux/arm/v7 for 32-bit Pi OS)
-docker buildx build --platform linux/arm64 -t borix:latest -f Dockerfile --load .
-docker save borix:latest | gzip > borix-arm64.tar.gz
-
-docker buildx build --platform linux/arm64 -t borix-soloist:latest -f Dockerfile.soloist --load .
-docker save borix-soloist:latest | gzip > borix-soloist-arm64.tar.gz
-```
-
-Upload `borix-arm64.tar.gz`, `borix-soloist-arm64.tar.gz`, and `install.sh` to your [GitHub Release](https://github.com/ZePWN/BORIX/releases).
+> **Manual export (optional)**: If you ever want to build and export release archives locally on your workstation instead of using GitHub Actions:
+> ```bash
+> # Example for 64-bit Raspberry Pi OS (use linux/arm/v7 for 32-bit Pi OS)
+> docker buildx build --platform linux/arm64 -t borix:latest -f Dockerfile --load .
+> docker save borix:latest | gzip > borix-arm64.tar.gz
+>
+> docker buildx build --platform linux/arm64 -t borix-soloist:latest -f Dockerfile.soloist --load .
+> docker save borix-soloist:latest | gzip > borix-soloist-arm64.tar.gz
+> ```
+> You can also trigger a build manually anytime from **GitHub → Actions → Build & Publish BORIX Docker Images → Run workflow**.
 
 ### On your Raspberry Pi
 

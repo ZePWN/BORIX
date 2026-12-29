@@ -15,3 +15,5 @@ docker-compose.yml
 Dockerfile*
 bun.lock
 metadata.json
+.github
+install.sh

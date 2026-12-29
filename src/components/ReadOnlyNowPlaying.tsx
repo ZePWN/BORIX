@@ -3,6 +3,7 @@ import { KeyRound, Lock, ShieldCheck, Smartphone, Volume2, VolumeX, X } from 'lu
 import type { AdminAuthStatus, AudioSettings, PlaybackState, Station } from '../shared/types';
 import { borixApi } from '../lib/api';
 import { VfdSpectrum } from './VfdSpectrum';
+import { VfdProgressBar } from './VfdProgressBar';
 
 const FALLBACK_ARTWORK = '/src/assets/images/analog_radio_artwork_1797887791771.jpg';
 const VOLUME_SEGMENTS = 20;
@@ -196,6 +197,19 @@ export const ReadOnlyNowPlaying: React.FC<ReadOnlyNowPlayingProps> = ({
             />
           </div>
         </div>
+
+        {/* Full-Width Retro VFD Playback Progress Bar (Spotify & Radio Paradise) */}
+        <VfdProgressBar
+          progress={state.trackProgress}
+          status={state.status}
+          source={state.source}
+          serverUpdatedAt={state.updatedAt}
+          isRadioParadise={Boolean(
+            activeStation &&
+              activeStation.rpChannel !== null &&
+              activeStation.rpChannel !== undefined
+          )}
+        />
 
         {/* Read-Only Volume Level Meter */}
         <div

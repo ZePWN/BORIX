@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Disc3,
@@ -23,13 +24,17 @@ import type {
   AudioSettings,
   PlaybackState,
   QueueTrack,
+  ScheduleStatus,
   SpotifyOAuthStatus,
   SpotifyPlaylistPreset,
+  SpotifyReshuffleQuota,
   Station,
   StreamQuality,
 } from '../shared/types';
 import { VfdSpectrum } from './VfdSpectrum';
+import { VfdProgressBar } from './VfdProgressBar';
 import { RotaryVolumeKnob } from './RotaryVolumeKnob';
+import { SchedulePowerBanner } from './SchedulePowerBanner';
 
 const FALLBACK_ARTWORK = '/src/assets/images/analog_radio_artwork_1797887791771.jpg';
 
@@ -47,6 +52,9 @@ interface TunerViewProps {
     options?: { shuffle?: boolean }
   ) => Promise<void> | void;
   onToggleShuffle: (enabled: boolean) => void;
+  onReshuffleSpotifyQueue: () => Promise<void> | void;
+  reshuffleQuota: SpotifyReshuffleQuota;
+  isAdmin: boolean;
   onRefreshSpotifyQueue: () => Promise<void> | void;
   onControl: (action: 'pause' | 'resume' | 'stop' | 'next' | 'prev') => void;
   onVolumeChange: (volume: number) => void;
@@ -59,6 +67,8 @@ interface TunerViewProps {
   lockScreenEnabled: boolean;
   lockScreenSupported: boolean;
   onToggleLockScreen: () => void;
+  scheduleStatus: ScheduleStatus;
+  onAdminTurnOnOverride: () => void;
 }
 
 type CombinedRow =
@@ -76,6 +86,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
   onSelectStation,
   onPlaySpotifyPlaylist,
   onToggleShuffle,
+  onReshuffleSpotifyQueue,
+  reshuffleQuota,
+  isAdmin,
   onRefreshSpotifyQueue,
   onControl,
   onVolumeChange,
@@ -88,7 +101,10 @@ export const TunerView: React.FC<TunerViewProps> = ({
   lockScreenEnabled,
   lockScreenSupported,
   onToggleLockScreen,
+  scheduleStatus,
+  onAdminTurnOnOverride,
 }) => {
+  const isLockedBySchedule = !isAdmin && scheduleStatus.powerOffLocked;
   // Favorites is the default Stations view
   const [filterMode, setFilterMode] = useState<'favorites' | 'all'>('favorites');
   const [searchQuery, setSearchQuery] = useState('');
@@ -105,6 +121,59 @@ export const TunerView: React.FC<TunerViewProps> = ({
     }
   });
   const [refreshingQueue, setRefreshingQueue] = useState(false);
+  const [reshufflingQueue, setReshufflingQueue] = useState(false);
+  const [remainingResetMs, setRemainingResetMs] = useState<number>(0);
+
+  // Anchor renewal countdown to local wall clock to avoid client/Pi clock skew
+  useEffect(() => {
+    if (reshuffleQuota.resetsAt === null) {
+      setRemainingResetMs(0);
+      return;
+    }
+
+    const serverRemaining = Math.max(0, reshuffleQuota.resetsAt - reshuffleQuota.serverNow);
+    if (serverRemaining <= 0) {
+      setRemainingResetMs(0);
+      return;
+    }
+
+    const targetLocalMs = Date.now() + serverRemaining;
+    const updateTick = () => {
+      setRemainingResetMs(Math.max(0, targetLocalMs - Date.now()));
+    };
+
+    updateTick();
+    const timer = window.setInterval(updateTick, 1000);
+    return () => window.clearInterval(timer);
+  }, [reshuffleQuota.resetsAt, reshuffleQuota.serverNow, reshuffleQuota.used]);
+
+  const effectiveQuotaExpired =
+    reshuffleQuota.resetsAt !== null && remainingResetMs <= 0;
+  const effectiveRemaining = effectiveQuotaExpired
+    ? reshuffleQuota.limit
+    : reshuffleQuota.remaining;
+  const effectiveUsed = effectiveQuotaExpired ? 0 : reshuffleQuota.used;
+  const reshuffleExhausted = !isAdmin && effectiveRemaining <= 0;
+
+  const formatCountdown = (ms: number): string => {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins > 0) {
+      return `${mins}m ${String(secs).padStart(2, '0')}s`;
+    }
+    return `${secs}s`;
+  };
+
+  const handleReshuffleClick = async () => {
+    if (reshufflingQueue || reshuffleExhausted || !isSpotify) return;
+    setReshufflingQueue(true);
+    try {
+      await onReshuffleSpotifyQueue();
+    } finally {
+      setReshufflingQueue(false);
+    }
+  };
 
   const toggleVolumeCollapsed = () => {
     setVolumeCollapsed((prev) => {
@@ -297,6 +366,12 @@ export const TunerView: React.FC<TunerViewProps> = ({
 
   return (
     <div className="space-y-6">
+      <SchedulePowerBanner
+        scheduleStatus={scheduleStatus}
+        isAdmin={isAdmin}
+        onAdminTurnOnOverride={onAdminTurnOnOverride}
+      />
+
       {/* Browser autoplay recovery notice (only in preview mode if browser blocks audio) */}
       {browserAudioNeedsGesture && state.driverMode === 'browser' && isPlaying && (
         <div className="rounded-xl border border-amber-600/40 dark:border-amber-400/35 bg-amber-50 dark:bg-amber-950/25 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -407,6 +482,19 @@ export const TunerView: React.FC<TunerViewProps> = ({
           </div>
         </div>
 
+        {/* Full-Width Retro VFD Playback Progress Bar (Spotify & Radio Paradise) */}
+        <VfdProgressBar
+          progress={state.trackProgress}
+          status={state.status}
+          source={state.source}
+          serverUpdatedAt={state.updatedAt}
+          isRadioParadise={Boolean(
+            activeStation &&
+              activeStation.rpChannel !== null &&
+              activeStation.rpChannel !== undefined
+          )}
+        />
+
         {/* Single-Track Previous & Up Next Context Strip (Both Radio & Spotify) */}
         {showTrackContextStrip && (
           <div
@@ -501,7 +589,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={() => onControl('prev')}
-              disabled={!isSpotify && stations.length < 2}
+              disabled={isLockedBySchedule || (!isSpotify && stations.length < 2)}
               aria-label={isSpotify ? 'Previous track' : 'Previous station'}
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
@@ -511,8 +599,8 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={handlePrimaryPlayToggle}
-              disabled={stations.length === 0 && !isSpotify}
-              className="h-11 px-6 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] font-semibold text-sm flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-40 transition-colors cursor-pointer"
+              disabled={isLockedBySchedule || (stations.length === 0 && !isSpotify)}
+              className="h-11 px-6 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] font-semibold text-sm flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
               <span>{isPlaying ? 'Pause' : 'Play'}</span>
@@ -521,7 +609,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={() => onControl('stop')}
-              disabled={state.status === 'stopped'}
+              disabled={isLockedBySchedule || state.status === 'stopped'}
               aria-label="Stop playback"
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
@@ -531,7 +619,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={() => onControl('next')}
-              disabled={!isSpotify && stations.length < 2}
+              disabled={isLockedBySchedule || (!isSpotify && stations.length < 2)}
               aria-label={isSpotify ? 'Next track' : 'Next station'}
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
@@ -542,10 +630,11 @@ export const TunerView: React.FC<TunerViewProps> = ({
             {isSpotify && (
               <button
                 type="button"
+                disabled={isLockedBySchedule}
                 onClick={() => onToggleShuffle(!shuffleEnabled)}
                 aria-pressed={shuffleEnabled}
                 aria-label={shuffleEnabled ? 'Turn shuffle off' : 'Turn shuffle on'}
-                className={`h-11 px-3.5 rounded-lg border text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`h-11 px-3.5 rounded-lg border text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                   shuffleEnabled
                     ? 'border-amber-600/60 dark:border-amber-400/60 bg-amber-600/12 dark:bg-amber-400/15 text-amber-800 dark:text-amber-300'
                     : 'border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#5E564C] dark:text-[#A99F91] hover:text-[#1C1917] dark:hover:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60'
@@ -585,8 +674,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
               >
                 <button
                   type="button"
+                  disabled={isLockedBySchedule}
                   onClick={() => onQualityChange('aac')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
                     state.quality === 'aac'
                       ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
                       : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
@@ -596,8 +686,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={isLockedBySchedule}
                   onClick={() => onQualityChange('flac')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
                     state.quality === 'flac'
                       ? 'bg-white dark:bg-[#26221D] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
                       : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
@@ -729,8 +820,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
                     <button
                       key={`st-${station.id}`}
                       type="button"
+                      disabled={isLockedBySchedule}
                       onClick={() => onSelectStation(station.id)}
-                      className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors cursor-pointer ${
+                      className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                         isSelected
                           ? 'bg-[#F8F3E8] dark:bg-[#241F19]'
                           : 'hover:bg-[#F7F4EE] dark:hover:bg-[#211D19]'
@@ -830,9 +922,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
                   <button
                     key={`sp-${playlist.id}`}
                     type="button"
-                    disabled={isLaunching}
+                    disabled={isLaunching || isLockedBySchedule}
                     onClick={() => void handleLaunchFavoritePlaylist(playlist)}
-                    className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors cursor-pointer disabled:opacity-60 ${
+                    className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                       isSelected
                         ? 'bg-[#F8F3E8] dark:bg-[#241F19]'
                         : 'hover:bg-[#F7F4EE] dark:hover:bg-[#211D19]'
@@ -972,7 +1064,12 @@ export const TunerView: React.FC<TunerViewProps> = ({
           {!showSpotifyQueue ? (
             <>
               {/* Expanded Rotary Dial View */}
-              <div className="py-6 flex items-center justify-center">
+              <div
+                aria-disabled={isLockedBySchedule}
+                className={`py-6 flex items-center justify-center ${
+                  isLockedBySchedule ? 'pointer-events-none opacity-50' : ''
+                }`}
+              >
                 <RotaryVolumeKnob
                   volume={state.volume}
                   maxVolume={settings.maxVolume}
@@ -1008,9 +1105,10 @@ export const TunerView: React.FC<TunerViewProps> = ({
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
+                    disabled={isLockedBySchedule}
                     onClick={onToggleMute}
                     aria-label={state.muted ? 'Unmute' : 'Mute'}
-                    className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                    className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
                       state.muted
                         ? 'border-amber-600/50 bg-amber-600/10 text-amber-800 dark:text-amber-300'
                         : 'border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60'
@@ -1025,12 +1123,13 @@ export const TunerView: React.FC<TunerViewProps> = ({
 
                   <input
                     type="range"
+                    disabled={isLockedBySchedule}
                     min={0}
                     max={settings.maxVolume}
                     value={state.muted ? 0 : clampedVol}
                     onChange={(e) => onVolumeChange(Number(e.target.value))}
                     aria-label="Master Volume slider"
-                    className="flex-1 accent-amber-600 dark:accent-amber-400 cursor-pointer"
+                    className="flex-1 accent-amber-600 dark:accent-amber-400 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                   />
 
                   <span className="w-12 text-right font-mono tabular-nums text-xs font-semibold text-[#1C1917] dark:text-[#F5F1EA] shrink-0">
@@ -1055,18 +1154,86 @@ export const TunerView: React.FC<TunerViewProps> = ({
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleManualQueueRefresh()}
-                    disabled={refreshingQueue}
-                    aria-label="Refresh Spotify queue"
-                    className="w-8 h-8 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] flex items-center justify-center text-[#5E564C] dark:text-[#A89F92] hover:text-[#1C1917] dark:hover:text-[#F5F1EA] cursor-pointer shrink-0"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${refreshingQueue ? 'animate-spin' : ''}`}
-                    />
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleReshuffleClick()}
+                      disabled={isLockedBySchedule || reshufflingQueue || reshuffleExhausted}
+                      title={
+                        reshuffleExhausted
+                          ? `Reshuffles auto-renew in ${formatCountdown(remainingResetMs)}`
+                          : isAdmin
+                            ? 'Reshuffle upcoming Spotify queue (Admin unlimited)'
+                            : `Reshuffle upcoming Spotify queue (${effectiveRemaining} of ${reshuffleQuota.limit} left)`
+                      }
+                      aria-label={
+                        reshuffleExhausted
+                          ? `Reshuffle limit reached. Auto-renews in ${formatCountdown(remainingResetMs)}`
+                          : 'Reshuffle Spotify queue'
+                      }
+                      className="h-8 px-2.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-[#1C1917] dark:text-[#F5F1EA] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <Shuffle
+                        className={`w-3.5 h-3.5 text-amber-700 dark:text-amber-400 ${
+                          reshufflingQueue ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>{reshufflingQueue ? 'Shuffling...' : 'Reshuffle'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleManualQueueRefresh()}
+                      disabled={refreshingQueue}
+                      aria-label="Refresh Spotify queue"
+                      className="w-8 h-8 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] flex items-center justify-center text-[#5E564C] dark:text-[#A89F92] hover:text-[#1C1917] dark:hover:text-[#F5F1EA] cursor-pointer shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${refreshingQueue ? 'animate-spin' : ''}`}
+                      />
+                    </button>
+                  </div>
                 </div>
+
+                {/* Reshuffle Allowance Warning / Status Strip */}
+                {isAdmin ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B6257] dark:text-[#A1978A]">
+                    <span className="text-amber-700 dark:text-amber-400 font-medium">
+                      Admin · Unlimited reshuffles
+                    </span>
+                    {effectiveUsed > 0 && remainingResetMs > 0 && (
+                      <span>
+                        Listeners: {effectiveRemaining}/{reshuffleQuota.limit} · Renews in{' '}
+                        {formatCountdown(remainingResetMs)}
+                      </span>
+                    )}
+                  </div>
+                ) : effectiveRemaining <= 0 ? (
+                  <div
+                    role="status"
+                    className="rounded-lg border border-red-300/80 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-3 py-2 flex items-start gap-2 text-xs text-red-800 dark:text-red-300"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    <span className="font-mono tabular-nums text-[11px] leading-snug">
+                      No reshuffles left · Auto-renews in {formatCountdown(remainingResetMs)}
+                    </span>
+                  </div>
+                ) : effectiveUsed > 0 && remainingResetMs > 0 ? (
+                  <div
+                    role="status"
+                    className="rounded-lg border border-amber-300/80 dark:border-amber-500/35 bg-amber-50/90 dark:bg-amber-950/25 px-3 py-2 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-700 dark:text-amber-400" />
+                    <span className="font-mono tabular-nums text-[11px] leading-snug">
+                      {effectiveRemaining} of {reshuffleQuota.limit} reshuffles left · Renews in{' '}
+                      {formatCountdown(remainingResetMs)}
+                    </span>
+                  </div>
+                ) : (
+                  <p className="text-[11px] font-mono tabular-nums text-[#6B6257] dark:text-[#9A9083]">
+                    {reshuffleQuota.limit} reshuffles available per {reshuffleQuota.windowMinutes} min
+                  </p>
+                )}
 
                 {queueItems.length === 0 ? (
                   <div className="flex-1 flex flex-col items-center justify-center text-center py-6 px-3 space-y-2">

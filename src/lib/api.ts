@@ -5,15 +5,27 @@ import type {
   AudioSettings,
   BorixBootstrapPayload,
   PlaybackState,
+  ScheduleActionType,
+  ScheduleConfig,
+  ScheduleDefaultOnSource,
+  ScheduleRule,
+  ScheduleStatus,
   SoloistStatus,
   SpotifyOAuthStatus,
   SpotifyPlaylistPreset,
+  SpotifyReshuffleQuota,
   SpotifyWebPlaylist,
   Station,
   StreamQuality,
   TrustedDeviceRecord,
   UserPinRecord,
 } from '../shared/types';
+
+export interface BorixApiError extends Error {
+  status?: number;
+  reshuffleQuota?: SpotifyReshuffleQuota;
+  scheduleStatus?: ScheduleStatus;
+}
 
 async function requestJson<T>(
   url: string,
@@ -39,9 +51,21 @@ async function requestJson<T>(
     },
   });
 
-  const data = (await response.json().catch(() => ({}))) as { error?: string } & T;
+  const data = (await response.json().catch(() => ({}))) as {
+    error?: string;
+    reshuffleQuota?: SpotifyReshuffleQuota;
+    scheduleStatus?: ScheduleStatus;
+  } & T;
   if (!response.ok) {
-    throw new Error(data.error || `Request failed (${response.status})`);
+    const err = new Error(data.error || `Request failed (${response.status})`) as BorixApiError;
+    err.status = response.status;
+    if (data.reshuffleQuota) {
+      err.reshuffleQuota = data.reshuffleQuota;
+    }
+    if (data.scheduleStatus) {
+      err.scheduleStatus = data.scheduleStatus;
+    }
+    throw err;
   }
   return data;
 }
@@ -53,6 +77,9 @@ export interface BorixEventHandlers {
   onSettings: (settings: AudioSettings) => void;
   onSoloist: (soloist: SoloistStatus) => void;
   onSpotifyOAuth?: (status: SpotifyOAuthStatus) => void;
+  onReshuffleQuota?: (quota: SpotifyReshuffleQuota) => void;
+  onSchedules?: (rules: ScheduleRule[]) => void;
+  onScheduleStatus?: (status: ScheduleStatus) => void;
   onDeviceRevoked?: (payload: { deviceId: string }) => void;
 }
 
@@ -131,6 +158,12 @@ export function subscribeBorixEvents(
               handlers.onSoloist(JSON.parse(rawData) as SoloistStatus);
             } else if (eventName === 'spotifyOAuth') {
               handlers.onSpotifyOAuth?.(JSON.parse(rawData) as SpotifyOAuthStatus);
+            } else if (eventName === 'reshuffleQuota') {
+              handlers.onReshuffleQuota?.(JSON.parse(rawData) as SpotifyReshuffleQuota);
+            } else if (eventName === 'schedules') {
+              handlers.onSchedules?.(JSON.parse(rawData) as ScheduleRule[]);
+            } else if (eventName === 'scheduleStatus') {
+              handlers.onScheduleStatus?.(JSON.parse(rawData) as ScheduleStatus);
             } else if (eventName === 'deviceRevoked') {
               handlers.onDeviceRevoked?.(JSON.parse(rawData) as { deviceId: string });
             }
@@ -275,6 +308,24 @@ export const borixApi = {
       {
         method: 'POST',
         body: JSON.stringify({ enabled }),
+      },
+      token
+    );
+  },
+
+  reshuffleSpotifyQueue(
+    token?: string | null
+  ): Promise<{
+    ok: boolean;
+    dispatched: boolean;
+    unlimited: boolean;
+    state: PlaybackState;
+    reshuffleQuota: SpotifyReshuffleQuota;
+  }> {
+    return requestJson(
+      '/api/spotify/reshuffle',
+      {
+        method: 'POST',
       },
       token
     );
@@ -648,6 +699,125 @@ export const borixApi = {
       {
         method: 'PUT',
         body: JSON.stringify(patch),
+      },
+      adminToken
+    );
+  },
+
+  // Schedules & Automated Power Controls
+  getSchedules(adminToken: string): Promise<{
+    rules: ScheduleRule[];
+    config: ScheduleConfig;
+    status: ScheduleStatus;
+  }> {
+    return requestJson('/api/schedules', {}, adminToken);
+  },
+
+  createSchedule(
+    payload: {
+      name: string;
+      enabled: boolean;
+      days: number[];
+      time: string;
+      action: ScheduleActionType;
+      targetVolume?: number;
+      stationId?: string;
+      playlistUri?: string;
+      playlistName?: string;
+      playlistCoverUrl?: string;
+      shuffle?: boolean;
+      useDefaultOnSource?: boolean;
+    },
+    adminToken: string
+  ): Promise<{ rule: ScheduleRule; rules: ScheduleRule[]; status: ScheduleStatus }> {
+    return requestJson(
+      '/api/schedules',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  updateSchedule(
+    id: string,
+    payload: Partial<{
+      name: string;
+      enabled: boolean;
+      days: number[];
+      time: string;
+      action: ScheduleActionType;
+      targetVolume?: number;
+      stationId?: string;
+      playlistUri?: string;
+      playlistName?: string;
+      playlistCoverUrl?: string;
+      shuffle?: boolean;
+      useDefaultOnSource?: boolean;
+    }>,
+    adminToken: string
+  ): Promise<{ rule: ScheduleRule; rules: ScheduleRule[]; status: ScheduleStatus }> {
+    return requestJson(
+      `/api/schedules/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  deleteSchedule(
+    id: string,
+    adminToken: string
+  ): Promise<{ ok: boolean; rules: ScheduleRule[]; status: ScheduleStatus }> {
+    return requestJson(
+      `/api/schedules/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+      adminToken
+    );
+  },
+
+  runScheduleNow(
+    id: string,
+    adminToken: string
+  ): Promise<{ ok: boolean; status: ScheduleStatus; state: PlaybackState }> {
+    return requestJson(
+      `/api/schedules/${encodeURIComponent(id)}/run`,
+      {
+        method: 'POST',
+      },
+      adminToken
+    );
+  },
+
+  updateScheduleConfig(
+    patch: { timezone?: string; defaultOnSource?: ScheduleDefaultOnSource },
+    adminToken: string
+  ): Promise<{ config: ScheduleConfig; status: ScheduleStatus }> {
+    return requestJson(
+      '/api/schedules/config',
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+      adminToken
+    );
+  },
+
+  setSchedulePower(
+    action: 'turn_on' | 'turn_off',
+    adminToken: string,
+    options?: { playDefaultSource?: boolean }
+  ): Promise<{ ok: boolean; status: ScheduleStatus; state: PlaybackState }> {
+    return requestJson(
+      '/api/schedules/power',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action, playDefaultSource: options?.playDefaultSource }),
       },
       adminToken
     );

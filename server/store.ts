@@ -2,7 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AudioSettings,
+  ScheduleConfig,
+  ScheduleDefaultOnSource,
+  ScheduleRule,
   SpotifyPlaylistPreset,
+  SpotifyReshuffleQuota,
   Station,
   TrustedDeviceRecord,
   UserPinRecord,
@@ -48,8 +52,44 @@ interface PersistedConfig {
   trustedDevices: StoredTrustedDevice[];
   spotifyAccount: StoredSpotifyAccount | null;
   spotifyPlaylists: SpotifyPlaylistPreset[];
+  reshuffleQuota?: {
+    used: number;
+    windowStartedAt: number | null;
+  };
+  scheduleConfig?: ScheduleConfig;
+  schedules?: ScheduleRule[];
   settings: AudioSettings;
   stations: Station[];
+}
+
+export function getServerSystemTimezone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && typeof tz === 'string') return tz;
+  } catch {
+    // Fallback to UTC
+  }
+  return 'UTC';
+}
+
+export function isValidIanaTimezone(tz: string): boolean {
+  if (!tz || typeof tz !== 'string') return false;
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function createDefaultScheduleConfig(): ScheduleConfig {
+  return {
+    timezone: getServerSystemTimezone(),
+    defaultOnSource: { type: 'none' },
+    powerOffLocked: false,
+    lockedRuleName: null,
+    lockedAt: null,
+  };
 }
 
 const DATA_DIR = path.resolve(
@@ -152,6 +192,9 @@ export function createDefaultSettings(): AudioSettings {
     maxVolume: 95,
     preferredQuality: 'aac',
     autoTakeoverSpotify: true,
+    spotifyCrossfadeSeconds: 0,
+    spotifyReshuffleLimit: 5,
+    spotifyReshuffleWindowMinutes: 30,
   };
 }
 
@@ -285,9 +328,82 @@ class BorixStore {
                       : 'backoffice',
                 }))
             : [],
+          reshuffleQuota:
+            parsed.reshuffleQuota &&
+            typeof parsed.reshuffleQuota.used === 'number' &&
+            Number.isFinite(parsed.reshuffleQuota.used) &&
+            parsed.reshuffleQuota.used > 0 &&
+            typeof parsed.reshuffleQuota.windowStartedAt === 'number' &&
+            Number.isFinite(parsed.reshuffleQuota.windowStartedAt)
+              ? {
+                  used: Math.max(0, Math.round(parsed.reshuffleQuota.used)),
+                  windowStartedAt: parsed.reshuffleQuota.windowStartedAt,
+                }
+              : { used: 0, windowStartedAt: null },
+          scheduleConfig: (() => {
+            const def = createDefaultScheduleConfig();
+            const raw = parsed.scheduleConfig;
+            if (!raw || typeof raw !== 'object') return def;
+            const tz =
+              typeof raw.timezone === 'string' && isValidIanaTimezone(raw.timezone.trim())
+                ? raw.timezone.trim()
+                : def.timezone;
+            const rawSrc = raw.defaultOnSource;
+            const defaultOnSource: ScheduleDefaultOnSource =
+              rawSrc && rawSrc.type === 'station' && typeof rawSrc.stationId === 'string'
+                ? { type: 'station', stationId: rawSrc.stationId }
+                : rawSrc && rawSrc.type === 'playlist' && typeof rawSrc.playlistUri === 'string'
+                  ? {
+                      type: 'playlist',
+                      playlistUri: rawSrc.playlistUri,
+                      playlistName:
+                        typeof rawSrc.playlistName === 'string' ? rawSrc.playlistName : undefined,
+                      playlistCoverUrl:
+                        typeof rawSrc.playlistCoverUrl === 'string'
+                          ? rawSrc.playlistCoverUrl
+                          : undefined,
+                      shuffle: Boolean(rawSrc.shuffle),
+                    }
+                  : { type: 'none' };
+            return {
+              timezone: tz,
+              defaultOnSource,
+              powerOffLocked: Boolean(raw.powerOffLocked),
+              lockedRuleName:
+                typeof raw.lockedRuleName === 'string' ? raw.lockedRuleName : null,
+              lockedAt: typeof raw.lockedAt === 'string' ? raw.lockedAt : null,
+            };
+          })(),
+          schedules: Array.isArray(parsed.schedules)
+            ? parsed.schedules.filter(
+                (r): r is ScheduleRule =>
+                  Boolean(r) &&
+                  typeof r.id === 'string' &&
+                  typeof r.name === 'string' &&
+                  typeof r.time === 'string' &&
+                  /^\d{2}:\d{2}$/.test(r.time) &&
+                  Array.isArray(r.days) &&
+                  typeof r.action === 'string'
+              )
+            : [],
           settings: {
             ...defaults,
             ...(parsed.settings ?? {}),
+            spotifyCrossfadeSeconds:
+              typeof parsed.settings?.spotifyCrossfadeSeconds === 'number' &&
+              Number.isFinite(parsed.settings.spotifyCrossfadeSeconds)
+                ? Math.max(0, Math.min(12, Math.round(parsed.settings.spotifyCrossfadeSeconds)))
+                : 0,
+            spotifyReshuffleLimit:
+              typeof parsed.settings?.spotifyReshuffleLimit === 'number' &&
+              Number.isFinite(parsed.settings.spotifyReshuffleLimit)
+                ? Math.max(1, Math.min(50, Math.round(parsed.settings.spotifyReshuffleLimit)))
+                : 5,
+            spotifyReshuffleWindowMinutes:
+              typeof parsed.settings?.spotifyReshuffleWindowMinutes === 'number' &&
+              Number.isFinite(parsed.settings.spotifyReshuffleWindowMinutes)
+                ? Math.max(5, Math.min(180, Math.round(parsed.settings.spotifyReshuffleWindowMinutes)))
+                : 30,
           },
           stations:
             Array.isArray(parsed.stations) && parsed.stations.length > 0
@@ -311,6 +427,9 @@ class BorixStore {
       trustedDevices: [],
       spotifyAccount: null,
       spotifyPlaylists: [],
+      reshuffleQuota: { used: 0, windowStartedAt: null },
+      scheduleConfig: createDefaultScheduleConfig(),
+      schedules: [],
       settings: createDefaultSettings(),
       stations: createDefaultStations(),
     };
@@ -718,6 +837,245 @@ class BorixStore {
     this.config = { ...this.config, settings: merged };
     this.saveConfig(this.config);
     return { ...merged };
+  }
+
+  public getReshuffleQuotaSnapshot(now = Date.now()): SpotifyReshuffleQuota {
+    const limit = Math.max(1, Math.min(50, Math.round(this.config.settings.spotifyReshuffleLimit ?? 5)));
+    const windowMinutes = Math.max(
+      5,
+      Math.min(180, Math.round(this.config.settings.spotifyReshuffleWindowMinutes ?? 30))
+    );
+    const windowMs = windowMinutes * 60_000;
+    const raw = this.config.reshuffleQuota ?? { used: 0, windowStartedAt: null };
+
+    let used = raw.used > 0 ? raw.used : 0;
+    let windowStartedAt = raw.windowStartedAt;
+
+    if (windowStartedAt !== null && now >= windowStartedAt + windowMs) {
+      used = 0;
+      windowStartedAt = null;
+      this.config = {
+        ...this.config,
+        reshuffleQuota: { used: 0, windowStartedAt: null },
+      };
+      this.saveConfig(this.config);
+    }
+
+    const resetsAt = windowStartedAt !== null ? windowStartedAt + windowMs : null;
+    const remaining = Math.max(0, limit - used);
+    return {
+      limit,
+      windowMinutes,
+      used,
+      remaining,
+      windowStartedAt,
+      resetsAt,
+      serverNow: now,
+    };
+  }
+
+  public consumeReshuffleQuota(now = Date.now()): {
+    allowed: boolean;
+    quota: SpotifyReshuffleQuota;
+  } {
+    const snapshot = this.getReshuffleQuotaSnapshot(now);
+    if (snapshot.remaining <= 0) {
+      return { allowed: false, quota: snapshot };
+    }
+
+    const nextUsed = snapshot.used + 1;
+    const nextStartedAt = snapshot.windowStartedAt ?? now;
+    const windowMs = snapshot.windowMinutes * 60_000;
+
+    this.config = {
+      ...this.config,
+      reshuffleQuota: {
+        used: nextUsed,
+        windowStartedAt: nextStartedAt,
+      },
+    };
+    this.saveConfig(this.config);
+
+    return {
+      allowed: true,
+      quota: {
+        limit: snapshot.limit,
+        windowMinutes: snapshot.windowMinutes,
+        used: nextUsed,
+        remaining: Math.max(0, snapshot.limit - nextUsed),
+        windowStartedAt: nextStartedAt,
+        resetsAt: nextStartedAt + windowMs,
+        serverNow: now,
+      },
+    };
+  }
+
+  // Schedules & Power-Off Lock
+  public getScheduleConfig(): ScheduleConfig {
+    const cfg = this.config.scheduleConfig ?? createDefaultScheduleConfig();
+    return {
+      ...cfg,
+      defaultOnSource: { ...cfg.defaultOnSource },
+    };
+  }
+
+  public updateScheduleConfig(
+    partial: Partial<Pick<ScheduleConfig, 'timezone' | 'defaultOnSource'>>
+  ): ScheduleConfig {
+    const current = this.getScheduleConfig();
+    const next: ScheduleConfig = {
+      ...current,
+      ...(partial.timezone !== undefined && isValidIanaTimezone(partial.timezone)
+        ? { timezone: partial.timezone }
+        : {}),
+      ...(partial.defaultOnSource !== undefined
+        ? { defaultOnSource: { ...partial.defaultOnSource } }
+        : {}),
+    };
+    this.config = { ...this.config, scheduleConfig: next };
+    this.saveConfig(this.config);
+    return this.getScheduleConfig();
+  }
+
+  public setSchedulePowerLock(locked: boolean, ruleName: string | null = null): ScheduleConfig {
+    const current = this.getScheduleConfig();
+    const next: ScheduleConfig = {
+      ...current,
+      powerOffLocked: locked,
+      lockedRuleName: locked ? ruleName || 'Scheduled Turn Off' : null,
+      lockedAt: locked ? new Date().toISOString() : null,
+    };
+    this.config = { ...this.config, scheduleConfig: next };
+    this.saveConfig(this.config);
+    return this.getScheduleConfig();
+  }
+
+  public getScheduleRules(): ScheduleRule[] {
+    const list = this.config.schedules ?? [];
+    return list
+      .slice()
+      .sort((a, b) => a.time.localeCompare(b.time) || a.name.localeCompare(b.name))
+      .map((r) => ({ ...r, days: r.days.slice() }));
+  }
+
+  public getScheduleRuleById(id: string): ScheduleRule | undefined {
+    const found = (this.config.schedules ?? []).find((r) => r.id === id);
+    return found ? { ...found, days: found.days.slice() } : undefined;
+  }
+
+  public addScheduleRule(
+    rule: Omit<ScheduleRule, 'createdAt' | 'updatedAt' | 'lastTriggeredKey'>
+  ): ScheduleRule {
+    const now = new Date().toISOString();
+    const created: ScheduleRule = {
+      ...rule,
+      days: rule.days.slice().sort((a, b) => a - b),
+      lastTriggeredKey: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const nextList = [...(this.config.schedules ?? []), created];
+    this.config = { ...this.config, schedules: nextList };
+    this.saveConfig(this.config);
+    return { ...created, days: created.days.slice() };
+  }
+
+  public updateScheduleRule(
+    id: string,
+    patch: Partial<Omit<ScheduleRule, 'id' | 'createdAt'>>
+  ): ScheduleRule | null {
+    const list = this.config.schedules ?? [];
+    const idx = list.findIndex((r) => r.id === id);
+    if (idx === -1) return null;
+    const updated: ScheduleRule = {
+      ...list[idx],
+      ...patch,
+      id,
+      days: (patch.days ?? list[idx].days).slice().sort((a, b) => a - b),
+      updatedAt: new Date().toISOString(),
+    };
+    const nextList = list.slice();
+    nextList[idx] = updated;
+    this.config = { ...this.config, schedules: nextList };
+    this.saveConfig(this.config);
+    return { ...updated, days: updated.days.slice() };
+  }
+
+  public deleteScheduleRule(id: string): boolean {
+    const list = this.config.schedules ?? [];
+    const remaining = list.filter((r) => r.id !== id);
+    if (remaining.length === list.length) return false;
+    this.config = { ...this.config, schedules: remaining };
+    this.saveConfig(this.config);
+    return true;
+  }
+
+  public markScheduleRuleTriggered(id: string, key: string): void {
+    const list = this.config.schedules ?? [];
+    const idx = list.findIndex((r) => r.id === id);
+    if (idx === -1) return;
+    if (list[idx].lastTriggeredKey === key) return;
+    const nextList = list.slice();
+    nextList[idx] = { ...list[idx], lastTriggeredKey: key };
+    this.config = { ...this.config, schedules: nextList };
+    this.saveConfig(this.config);
+  }
+
+  public syncSoloistCrossfadePrefs(seconds: number): void {
+    const clamped = Math.max(0, Math.min(12, Math.round(Number.isFinite(seconds) ? seconds : 0)));
+    const soloistDir = path.resolve(DATA_DIR, 'soloist');
+    if (!soloistDir.startsWith(DATA_DIR + path.sep)) {
+      return;
+    }
+
+    const upsertPrefsFile = (filePath: string, enabled: boolean, durationMs: number): void => {
+      const resolved = path.resolve(filePath);
+      if (!resolved.startsWith(soloistDir + path.sep)) {
+        return;
+      }
+      let existingLines: string[] = [];
+      if (fs.existsSync(resolved)) {
+        const raw = fs.readFileSync(resolved, 'utf8');
+        existingLines = raw
+          .split(/\r?\n/)
+          .filter(
+            (line) =>
+              line.trim().length > 0 &&
+              !line.startsWith('audio.crossfade_v2=') &&
+              !line.startsWith('audio.crossfade.time_v2=')
+          );
+      }
+      existingLines.push(`audio.crossfade_v2=${enabled ? 'true' : 'false'}`);
+      existingLines.push(`audio.crossfade.time_v2=${durationMs}`);
+      const tmpPath = `${resolved}.borix.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, `${existingLines.join('\n')}\n`, 'utf8');
+      fs.renameSync(tmpPath, resolved);
+    };
+
+    try {
+      if (!fs.existsSync(soloistDir)) {
+        fs.mkdirSync(soloistDir, { recursive: true });
+      }
+      const markerPath = path.resolve(soloistDir, '.borix-crossfade');
+      const markerTmp = `${markerPath}.${process.pid}.tmp`;
+      fs.writeFileSync(markerTmp, `${clamped}\n`, 'utf8');
+      fs.renameSync(markerTmp, markerPath);
+
+      const enabled = clamped > 0;
+      const durationMs = enabled ? clamped * 1000 : 0;
+      upsertPrefsFile(path.join(soloistDir, 'prefs'), enabled, durationMs);
+
+      const usersDir = path.join(soloistDir, 'Users');
+      if (fs.existsSync(usersDir)) {
+        for (const entry of fs.readdirSync(usersDir, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            upsertPrefsFile(path.join(usersDir, entry.name, 'prefs'), enabled, durationMs);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[BORIX] Could not sync Spotify Soloist crossfade prefs:', err);
+    }
   }
 
   // Radio Stations

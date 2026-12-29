@@ -11,10 +11,13 @@ import type {
   AudioSettings,
   OutputMode,
   PlaybackState,
+  ScheduleActionType,
+  ScheduleDefaultOnSource,
   Station,
   StreamQuality,
 } from './src/shared/types.ts';
 import { audioController } from './server/audioController.ts';
+import { scheduleEngine } from './server/scheduler.ts';
 import {
   DEVICE_TRUST_COOKIE_NAME,
   checkAuthRateLimit,
@@ -69,7 +72,7 @@ import {
   setSpotifyShuffleViaWebApi,
   setSpotifyVolumeViaWebApi,
 } from './server/spotifyOAuth.ts';
-import { store, type StoredTrustedDevice } from './server/store.ts';
+import { isValidIanaTimezone, store, type StoredTrustedDevice } from './server/store.ts';
 import {
   buildOtpAuthUri,
   decryptSecret,
@@ -240,6 +243,9 @@ async function startServer(): Promise<void> {
         auth,
         soloist: { ...soloist, wsUrl: 'local' },
         spotifyOAuth: { configured: spotifyOAuth.configured, connected: false },
+        reshuffleQuota: store.getReshuffleQuotaSnapshot(),
+        schedules: [],
+        scheduleStatus: scheduleEngine.getStatus(),
       });
       return;
     }
@@ -252,6 +258,9 @@ async function startServer(): Promise<void> {
       auth,
       soloist,
       spotifyOAuth,
+      reshuffleQuota: store.getReshuffleQuotaSnapshot(),
+      schedules: auth.role === 'admin' ? store.getScheduleRules() : [],
+      scheduleStatus: scheduleEngine.getStatus(),
     });
   });
 
@@ -286,6 +295,7 @@ async function startServer(): Promise<void> {
       const currentState = audioController.getState();
       sendEvent('state', sanitizeReadOnlyState(currentState));
       sendEvent('stations', sanitizeActiveStationOnly(store.getStations(), currentState.stationId));
+      sendEvent('scheduleStatus', scheduleEngine.getStatus());
     } else {
       sendEvent('state', audioController.getState());
       sendEvent('stations', store.getStations());
@@ -293,11 +303,19 @@ async function startServer(): Promise<void> {
       sendEvent('settings', store.getSettings());
       sendEvent('soloist', soloistClient.getStatus());
       sendEvent('spotifyOAuth', getSpotifyOAuthStatus());
+      sendEvent('reshuffleQuota', store.getReshuffleQuotaSnapshot());
+      sendEvent('scheduleStatus', scheduleEngine.getStatus());
+      if (auth.role === 'admin') {
+        sendEvent('schedules', store.getScheduleRules());
+      }
     }
 
     const unsubscribe = audioController.subscribe((eventName, payload) => {
       if (eventName === 'deviceRevoked') {
         sendEvent('deviceRevoked', payload);
+        return;
+      }
+      if (eventName === 'schedules' && auth.role !== 'admin') {
         return;
       }
       if (isReadOnlyViewer) {
@@ -308,6 +326,8 @@ async function startServer(): Promise<void> {
         } else if (eventName === 'stations') {
           const activeId = audioController.getState().stationId;
           sendEvent('stations', sanitizeActiveStationOnly(payload as Station[], activeId));
+        } else if (eventName === 'scheduleStatus') {
+          sendEvent('scheduleStatus', payload);
         }
         return;
       }
@@ -365,6 +385,7 @@ async function startServer(): Promise<void> {
         currentTrack: data.currentlyPlaying,
         contextUri: data.contextUri,
         isPlaying: data.isPlaying,
+        progress: data.progress,
       });
     } catch {
       // Ignore transient background sync errors
@@ -381,7 +402,259 @@ async function startServer(): Promise<void> {
     }
   };
 
+  const enforceScheduleUnlocked = (req: Request, res: Response): boolean => {
+    const cfg = store.getScheduleConfig();
+    if (!cfg.powerOffLocked) return true;
+    const callerSession = getValidSession(extractBearerToken(req));
+    if (callerSession?.role === 'admin') return true;
+    const status = scheduleEngine.getStatus();
+    res.status(423).json({
+      error: status.nextTurnOn
+        ? `BORIX is turned off by schedule until ${status.nextTurnOn.localTimeLabel}. Only an Admin can override.`
+        : 'BORIX is turned off by schedule. Only an Admin can override.',
+      scheduleStatus: status,
+    });
+    return false;
+  };
+
+  const executeStationSwitch = async (
+    stationId: string,
+    quality?: StreamQuality
+  ): Promise<PlaybackState> => {
+    clearScheduledSpotifySyncs();
+    // Pause Spotify on the Raspberry Pi if active so PipeWire/ALSA releases cleanly for radio
+    if (audioController.getState().source === 'spotify') {
+      const settings = store.getSettings();
+      let pausedSoloist = false;
+      if (soloistClient.isReadyForControl()) {
+        const ack = await soloistClient.pauseWithAck();
+        pausedSoloist = ack.ok;
+      }
+      if (!pausedSoloist && hasConnectedSpotifyAccount()) {
+        await controlSpotifyPlaybackViaWebApi(
+          undefined,
+          'pause',
+          settings.spotifyDeviceName
+        ).catch(() => ({ ok: false }));
+      }
+    }
+    return audioController.playStation(stationId, quality);
+  };
+
+  const executeVolumeChange = (
+    volume?: number,
+    muted?: boolean,
+    syncExternal = true
+  ): PlaybackState => {
+    const next = audioController.setVolume(volume, muted);
+    if (syncExternal && next.source === 'spotify') {
+      const targetVolume = next.muted ? 0 : next.volume;
+      const settings = store.getSettings();
+      let sentViaSoloist = false;
+      if (soloistClient.isReadyForControl()) {
+        sentViaSoloist = soloistClient.setVolume(targetVolume);
+      }
+      if (hasConnectedSpotifyAccount()) {
+        if (!sentViaSoloist || !soloistClient.getStatus().isActive) {
+          void setSpotifyVolumeViaWebApi(
+            undefined,
+            targetVolume,
+            settings.spotifyDeviceName
+          ).catch(() => false);
+        }
+      }
+    }
+    return next;
+  };
+
+  const executeStopAllPlayback = async (): Promise<void> => {
+    clearScheduledSpotifySyncs();
+    const current = audioController.getState();
+    if (current.source === 'spotify') {
+      const settings = store.getSettings();
+      let pausedSoloist = false;
+      if (soloistClient.isReadyForControl()) {
+        const ack = await soloistClient.pauseWithAck();
+        pausedSoloist = ack.ok;
+      }
+      if (!pausedSoloist && hasConnectedSpotifyAccount()) {
+        await controlSpotifyPlaybackViaWebApi(
+          undefined,
+          'pause',
+          settings.spotifyDeviceName
+        ).catch(() => ({ ok: false }));
+      }
+    }
+    audioController.controlPlayback('stop');
+  };
+
+  const executeSpotifyPlaylistPiOnly = async (params: {
+    uri: string;
+    name?: string;
+    coverUrl?: string;
+    shuffle?: boolean;
+  }): Promise<
+    | { ok: true; via: 'soloist' | 'web_api' | 'preview'; deviceName: string; state: PlaybackState }
+    | { ok: false; status: number; error: string }
+  > => {
+    const spotifyConnected = hasConnectedSpotifyAccount();
+    const settings = store.getSettings();
+    const current = audioController.getState();
+    const safeCover = params.coverUrl?.startsWith('https://') ? params.coverUrl : undefined;
+
+    if (current.source === 'radio') {
+      audioController.controlPlayback('pause');
+    }
+
+    // 1. Primary path on Raspberry Pi: claim Pi ownership via Soloist transfer, then play playlist URI
+    let soloistError: string | undefined;
+    if (soloistClient.isReadyForControl()) {
+      const transferAck = await soloistClient.transferWithAck();
+      if (transferAck.ok) {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const playAck = await soloistClient.playPlaylistContextWithAck(params.uri);
+      if (playAck.ok) {
+        if (typeof params.shuffle === 'boolean') {
+          setTimeout(() => {
+            soloistClient.setShuffle(params.shuffle!);
+          }, 300);
+          if (spotifyConnected) {
+            setTimeout(() => {
+              void setSpotifyShuffleViaWebApi(
+                undefined,
+                params.shuffle!,
+                settings.spotifyDeviceName
+              ).catch(() => false);
+            }, 600);
+          }
+        }
+        const nextState = audioController.handleSpotifyEvent({
+          event: 'playing',
+          title: params.name || 'Spotify Playlist',
+          artist: `Spotify Soloist · ${settings.spotifyDeviceName}`,
+          album: params.uri,
+          coverUrl: safeCover,
+          shuffle: params.shuffle,
+          contextUri: params.uri,
+          contextName: params.name || undefined,
+          resetQueue: true,
+          queueSourceNote: 'Syncing playlist queue...',
+        });
+        scheduleSpotifySync([900, 2300, 4200]);
+        return { ok: true, via: 'soloist', deviceName: settings.spotifyDeviceName, state: nextState };
+      }
+      soloistError = playAck.error;
+    }
+
+    // 2. Fallback path: Spotify Web API strictly targeting the Raspberry Pi BORIX receiver
+    if (spotifyConnected) {
+      try {
+        const result = await playPlaylistViaSpotifyWebApi(
+          undefined,
+          params.uri,
+          settings.spotifyDeviceName,
+          {
+            shuffle: params.shuffle,
+            wakeUpReceiver: soloistClient.isReadyForControl()
+              ? async () => {
+                  const ack = await soloistClient.transferWithAck();
+                  return ack.ok;
+                }
+              : undefined,
+          }
+        );
+        const nextState = audioController.handleSpotifyEvent({
+          event: 'playing',
+          title: params.name || 'Spotify Playlist',
+          artist: `Spotify · ${result.deviceName}`,
+          album: params.uri,
+          coverUrl: safeCover,
+          shuffle: params.shuffle,
+          contextUri: params.uri,
+          contextName: params.name || undefined,
+          resetQueue: true,
+          queueSourceNote: 'Syncing playlist queue...',
+        });
+        scheduleSpotifySync([900, 2300, 4200]);
+        return { ok: true, via: 'web_api', deviceName: result.deviceName, state: nextState };
+      } catch (err) {
+        const solStatus = soloistClient.getStatus();
+        let detailedError: string;
+        if (solStatus.connected && !solStatus.authenticated) {
+          detailedError = `Spotify Soloist is running on your Raspberry Pi, but it is not paired to your Spotify account yet. Open the Spotify app on your phone or computer (on the same Wi-Fi) and select "${settings.spotifyDeviceName}" under Connect to a device once to pair it.`;
+        } else if (!solStatus.connected) {
+          detailedError = `Spotify Soloist is not connected (${solStatus.wsUrl}) and "${settings.spotifyDeviceName}" was not found in Spotify Connect. Check that the borix-soloist container is running on your Raspberry Pi.`;
+        } else if (soloistError) {
+          detailedError = `Spotify Soloist could not start playback (${soloistError}), and "${settings.spotifyDeviceName}" was not found in Spotify Connect.`;
+        } else {
+          detailedError =
+            err instanceof Error
+              ? err.message
+              : `Could not start Spotify playback on Raspberry Pi "${settings.spotifyDeviceName}".`;
+        }
+        return { ok: false, status: 400, error: detailedError };
+      }
+    }
+
+    // 3. Browser preview fallback when running without Pi ALSA/Soloist/OAuth
+    if (current.driverMode === 'browser') {
+      const nextState = audioController.handleSpotifyEvent({
+        event: 'playing',
+        title: params.name || 'Spotify Playlist',
+        artist: `Preview · ${settings.spotifyDeviceName}`,
+        album: params.uri,
+        coverUrl: safeCover,
+        shuffle: params.shuffle,
+        contextUri: params.uri,
+        contextName: params.name || undefined,
+        positionMs: 0,
+        durationMs: 220_000,
+        syncedAt: Date.now(),
+        resetQueue: true,
+        queueSourceNote: 'Preview Spotify queue',
+      });
+      return { ok: true, via: 'preview', deviceName: settings.spotifyDeviceName, state: nextState };
+    }
+
+    const solStatus = soloistClient.getStatus();
+    return {
+      ok: false,
+      status: 503,
+      error:
+        solStatus.connected && !solStatus.authenticated
+          ? `Spotify Soloist is running on your Raspberry Pi, but it is not paired yet. Open Spotify on your phone or computer (same Wi-Fi) and select "${settings.spotifyDeviceName}" under Connect to a device once.`
+          : soloistError ||
+            `Spotify Soloist is not connected (${solStatus.wsUrl}). Check that the borix-soloist container is running on your Raspberry Pi.`,
+    };
+  };
+
+  // Configure and start the scheduled automation engine
+  scheduleEngine.configure({
+    playStation: async (stationId) => {
+      await executeStationSwitch(stationId);
+    },
+    playPlaylist: async (options) => {
+      const result = await executeSpotifyPlaylistPiOnly(options);
+      if (!result.ok) {
+        throw new Error(result.error);
+      }
+    },
+    stopAll: async () => {
+      await executeStopAllPlayback();
+    },
+    setVolume: (volume, muted, syncExternal = true) => {
+      executeVolumeChange(volume, muted, syncExternal);
+    },
+    getPlaybackState: () => audioController.getState(),
+    broadcast: (eventName, payload) => {
+      audioController.broadcast(eventName, payload);
+    },
+  });
+  scheduleEngine.start();
+
   app.post('/api/playback/play', requireListenerAuth, async (req: Request, res: Response) => {
+    if (!enforceScheduleUnlocked(req, res)) return;
     const stationId = sanitizeText(req.body?.stationId, 80);
     const qualityRaw = req.body?.quality;
     const quality: StreamQuality | undefined =
@@ -393,24 +666,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      clearScheduledSpotifySyncs();
-      // Pause Spotify on the Raspberry Pi if active so PipeWire/ALSA releases cleanly for radio
-      if (audioController.getState().source === 'spotify') {
-        const settings = store.getSettings();
-        let pausedSoloist = false;
-        if (soloistClient.isReadyForControl()) {
-          const ack = await soloistClient.pauseWithAck();
-          pausedSoloist = ack.ok;
-        }
-        if (!pausedSoloist && hasConnectedSpotifyAccount()) {
-          await controlSpotifyPlaybackViaWebApi(
-            undefined,
-            'pause',
-            settings.spotifyDeviceName
-          ).catch(() => ({ ok: false }));
-        }
-      }
-      const next = audioController.playStation(stationId, quality);
+      const next = await executeStationSwitch(stationId, quality);
       res.json({ state: next });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Station not found.' });
@@ -418,6 +674,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/playback/control', requireListenerAuth, async (req: Request, res: Response) => {
+    if (!enforceScheduleUnlocked(req, res)) return;
     const action = req.body?.action;
     if (
       action !== 'pause' &&
@@ -510,34 +767,19 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/playback/volume', requireListenerAuth, (req: Request, res: Response) => {
+    if (!enforceScheduleUnlocked(req, res)) return;
     const volume = typeof req.body?.volume === 'number' ? req.body.volume : undefined;
     const muted = typeof req.body?.muted === 'boolean' ? req.body.muted : undefined;
     if (volume === undefined && muted === undefined) {
       res.status(400).json({ error: 'Provide volume or muted flag.' });
       return;
     }
-    const next = audioController.setVolume(volume, muted);
-    if (next.source === 'spotify') {
-      const targetVolume = next.muted ? 0 : next.volume;
-      const settings = store.getSettings();
-      let sentViaSoloist = false;
-      if (soloistClient.isReadyForControl()) {
-        sentViaSoloist = soloistClient.setVolume(targetVolume);
-      }
-      if (hasConnectedSpotifyAccount() && isTrustedRequestOrigin(req)) {
-        if (!sentViaSoloist || !soloistClient.getStatus().isActive) {
-          void setSpotifyVolumeViaWebApi(
-            undefined,
-            targetVolume,
-            settings.spotifyDeviceName
-          ).catch(() => false);
-        }
-      }
-    }
+    const next = executeVolumeChange(volume, muted, isTrustedRequestOrigin(req));
     res.json({ state: next });
   });
 
   app.post('/api/playback/quality', requireListenerAuth, (req: Request, res: Response) => {
+    if (!enforceScheduleUnlocked(req, res)) return;
     const quality = req.body?.quality;
     if (quality !== 'aac' && quality !== 'flac') {
       res.status(400).json({ error: 'Quality must be aac or flac.' });
@@ -682,6 +924,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/spotify/playlists/play', requireListenerAuth, async (req: Request, res: Response) => {
+    if (!enforceScheduleUnlocked(req, res)) return;
     const spotifyConnected = hasConnectedSpotifyAccount();
     if (spotifyConnected && !isTrustedRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin.' });
@@ -711,104 +954,23 @@ async function startServer(): Promise<void> {
       }
     }
 
-    const settings = store.getSettings();
-
-    // Always pause internet radio first so Raspberry Pi 3.5mm aux / USB DAC is free for Spotify
-    if (audioController.getState().source === 'radio') {
-      audioController.controlPlayback('pause');
-    }
-
-    // 1. Primary path on Raspberry Pi: claim Pi ownership via Soloist transfer, then play playlist URI
-    let soloistError: string | undefined;
-    if (soloistClient.isReadyForControl()) {
-      const transferAck = await soloistClient.transferWithAck();
-      if (transferAck.ok) {
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      if (typeof requestedShuffle === 'boolean') {
-        soloistClient.setShuffle(requestedShuffle);
-      }
-      const playAck = await soloistClient.playPlaylistContextWithAck(uriCheck.uri);
-      if (playAck.ok) {
-        if (typeof requestedShuffle === 'boolean' && spotifyConnected) {
-          void setSpotifyShuffleViaWebApi(
-            undefined,
-            requestedShuffle,
-            settings.spotifyDeviceName
-          ).catch(() => false);
-        }
-        const nextState = audioController.handleSpotifyEvent({
-          event: 'playing',
-          title: playlistName || 'Spotify Playlist',
-          artist: `Spotify Soloist · ${settings.spotifyDeviceName}`,
-          album: uriCheck.uri,
-          coverUrl: coverUrl.startsWith('https://') ? coverUrl : undefined,
-          shuffle: requestedShuffle,
-          contextUri: uriCheck.uri,
-          contextName: playlistName || undefined,
-          resetQueue: true,
-          queueSourceNote: 'Syncing playlist queue...',
-        });
-        scheduleSpotifySync([900, 2300, 4200]);
-        res.json({
-          ok: true,
-          via: 'soloist',
-          state: nextState,
-        });
-        return;
-      }
-      soloistError = playAck.error;
-    }
-
-    // 2. Fallback path: Spotify Web API strictly targeting the Raspberry Pi BORIX receiver
-    if (spotifyConnected) {
-      try {
-        const result = await playPlaylistViaSpotifyWebApi(
-          undefined,
-          uriCheck.uri,
-          settings.spotifyDeviceName,
-          { shuffle: requestedShuffle }
-        );
-        const nextState = audioController.handleSpotifyEvent({
-          event: 'playing',
-          title: playlistName || 'Spotify Playlist',
-          artist: `Spotify · ${result.deviceName}`,
-          album: uriCheck.uri,
-          coverUrl: coverUrl.startsWith('https://') ? coverUrl : undefined,
-          shuffle: requestedShuffle,
-          contextUri: uriCheck.uri,
-          contextName: playlistName || undefined,
-          resetQueue: true,
-          queueSourceNote: 'Syncing playlist queue...',
-        });
-        scheduleSpotifySync([900, 2300, 4200]);
-        res.json({
-          ok: true,
-          via: 'web_api',
-          deviceName: result.deviceName,
-          state: nextState,
-        });
-        return;
-      } catch (err) {
-        res.status(400).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : soloistError ||
-                `Could not start Spotify playback on Raspberry Pi "${settings.spotifyDeviceName}".`,
-        });
-        return;
-      }
-    }
-
-    res.status(503).json({
-      error:
-        soloistError ||
-        `Raspberry Pi receiver "${settings.spotifyDeviceName}" is offline or not signed in to Spotify Soloist. Start and sign in to Spotify Soloist on your Raspberry Pi first.`,
+    const result = await executeSpotifyPlaylistPiOnly({
+      uri: uriCheck.uri,
+      name: playlistName || undefined,
+      coverUrl: coverUrl || undefined,
+      shuffle: requestedShuffle,
     });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    res.json(result);
   });
 
   app.post('/api/spotify/shuffle', requireListenerAuth, async (req: Request, res: Response) => {
+    if (!enforceScheduleUnlocked(req, res)) return;
     const spotifyConnected = hasConnectedSpotifyAccount();
     if (spotifyConnected && !isTrustedRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin.' });
@@ -843,6 +1005,124 @@ async function startServer(): Promise<void> {
       scheduleSpotifySync([900, 2200]);
     }
     res.json({ ok: true, dispatched, state: next });
+  });
+
+  // Server-authoritative Spotify reshuffle quota auto-renewal timer
+  let reshuffleResetTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleReshuffleRenewalTimer = () => {
+    if (reshuffleResetTimer) {
+      clearTimeout(reshuffleResetTimer);
+      reshuffleResetTimer = null;
+    }
+    const snapshot = store.getReshuffleQuotaSnapshot();
+    if (snapshot.resetsAt === null) return;
+    const delayMs = Math.max(250, snapshot.resetsAt - Date.now() + 100);
+    reshuffleResetTimer = setTimeout(() => {
+      reshuffleResetTimer = null;
+      const fresh = store.getReshuffleQuotaSnapshot();
+      audioController.broadcast('reshuffleQuota', fresh);
+      if (fresh.resetsAt !== null) {
+        scheduleReshuffleRenewalTimer();
+      }
+    }, Math.min(delayMs, 24 * 60 * 60 * 1000));
+    reshuffleResetTimer.unref?.();
+  };
+  scheduleReshuffleRenewalTimer();
+
+  app.post('/api/spotify/reshuffle', requireListenerAuth, async (req: Request, res: Response) => {
+    if (!enforceScheduleUnlocked(req, res)) return;
+    const spotifyConnected = hasConnectedSpotifyAccount();
+    if (spotifyConnected && !isTrustedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    const current = audioController.getState();
+    if (current.source !== 'spotify') {
+      res.status(400).json({ error: 'Start a Spotify playlist before reshuffling the queue.' });
+      return;
+    }
+
+    const callerSession = getValidSession(extractBearerToken(req));
+    const isAdmin = callerSession?.role === 'admin';
+
+    const preQuota = store.getReshuffleQuotaSnapshot();
+    if (!isAdmin && preQuota.remaining <= 0) {
+      const waitMins = preQuota.resetsAt
+        ? Math.max(1, Math.ceil((preQuota.resetsAt - Date.now()) / 60_000))
+        : preQuota.windowMinutes;
+      res.status(429).json({
+        error: `Reshuffle limit reached. Reshuffles auto-renew in about ${waitMins} min.`,
+        reshuffleQuota: preQuota,
+      });
+      return;
+    }
+
+    const settings = store.getSettings();
+    let dispatched = false;
+    let nextState = current;
+
+    if (current.driverMode === 'browser' && !soloistClient.isReadyForControl() && !spotifyConnected) {
+      nextState = audioController.shufflePreviewQueue();
+      dispatched = true;
+    } else {
+      const sleepMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      if (soloistClient.isReadyForControl()) {
+        const offAck = await soloistClient.setShuffleWithAck(false);
+        await sleepMs(300);
+        const onAck = await soloistClient.setShuffleWithAck(true);
+        if (onAck.ok || offAck.ok) dispatched = true;
+      }
+
+      if (!dispatched && spotifyConnected) {
+        await setSpotifyShuffleViaWebApi(undefined, false, settings.spotifyDeviceName).catch(
+          () => false
+        );
+        await sleepMs(300);
+        const webOn = await setSpotifyShuffleViaWebApi(
+          undefined,
+          true,
+          settings.spotifyDeviceName
+        ).catch(() => false);
+        if (webOn) dispatched = true;
+      }
+
+      if (!dispatched) {
+        res.status(503).json({
+          error: `Could not reach Spotify receiver "${settings.spotifyDeviceName}" to reshuffle the queue.`,
+          reshuffleQuota: store.getReshuffleQuotaSnapshot(),
+        });
+        return;
+      }
+
+      nextState = audioController.setSpotifyShuffle(true);
+      scheduleSpotifySync([650, 1800, 3200]);
+    }
+
+    let finalQuota = store.getReshuffleQuotaSnapshot();
+    if (!isAdmin) {
+      const consumed = store.consumeReshuffleQuota();
+      if (!consumed.allowed) {
+        // Race safety if another listener grabbed the last slot concurrently
+        res.status(429).json({
+          error: 'Reshuffle limit reached while processing request.',
+          reshuffleQuota: consumed.quota,
+        });
+        return;
+      }
+      finalQuota = consumed.quota;
+      audioController.broadcast('reshuffleQuota', finalQuota);
+      scheduleReshuffleRenewalTimer();
+    }
+
+    res.json({
+      ok: true,
+      dispatched,
+      unlimited: isAdmin,
+      state: nextState,
+      reshuffleQuota: finalQuota,
+    });
   });
 
   app.get('/api/spotify/queue', requireListenerAuth, async (_req: Request, res: Response) => {
@@ -896,6 +1176,7 @@ async function startServer(): Promise<void> {
         currentTrack: data.currentlyPlaying,
         contextUri: data.contextUri,
         isPlaying: data.isPlaying,
+        progress: data.progress,
       });
       res.json({
         connected: true,
@@ -1105,6 +1386,9 @@ async function startServer(): Promise<void> {
         title: 'Time (You and I)',
         album: 'Mordechai',
         shuffle: true,
+        positionMs: 48_000,
+        durationMs: 342_000,
+        syncedAt: Date.now(),
         queue: [
           {
             id: 'preview-sp-2',
@@ -2002,10 +2286,426 @@ async function startServer(): Promise<void> {
       patch.autoTakeoverSpotify = req.body.autoTakeoverSpotify;
     }
 
+    if (
+      typeof req.body?.spotifyCrossfadeSeconds === 'number' &&
+      Number.isFinite(req.body.spotifyCrossfadeSeconds)
+    ) {
+      patch.spotifyCrossfadeSeconds = Math.max(
+        0,
+        Math.min(12, Math.round(req.body.spotifyCrossfadeSeconds))
+      );
+    }
+
+    if (
+      typeof req.body?.spotifyReshuffleLimit === 'number' &&
+      Number.isFinite(req.body.spotifyReshuffleLimit)
+    ) {
+      patch.spotifyReshuffleLimit = Math.max(
+        1,
+        Math.min(50, Math.round(req.body.spotifyReshuffleLimit))
+      );
+    }
+
+    if (
+      typeof req.body?.spotifyReshuffleWindowMinutes === 'number' &&
+      Number.isFinite(req.body.spotifyReshuffleWindowMinutes)
+    ) {
+      patch.spotifyReshuffleWindowMinutes = Math.max(
+        5,
+        Math.min(180, Math.round(req.body.spotifyReshuffleWindowMinutes))
+      );
+    }
+
     const updated = store.updateSettings(patch);
+    if (patch.spotifyCrossfadeSeconds !== undefined) {
+      store.syncSoloistCrossfadePrefs(updated.spotifyCrossfadeSeconds);
+    }
     audioController.syncSettings(updated);
     audioController.broadcast('settings', updated);
-    res.json({ settings: updated, state: audioController.getState() });
+    if (
+      patch.spotifyReshuffleLimit !== undefined ||
+      patch.spotifyReshuffleWindowMinutes !== undefined
+    ) {
+      scheduleReshuffleRenewalTimer();
+      audioController.broadcast('reshuffleQuota', store.getReshuffleQuotaSnapshot());
+    }
+    res.json({
+      settings: updated,
+      state: audioController.getState(),
+      reshuffleQuota: store.getReshuffleQuotaSnapshot(),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Back-Office Protected Schedules & Automated Power Controls
+  // ---------------------------------------------------------------------------
+  const isValidScheduleAction = (value: unknown): value is ScheduleActionType =>
+    value === 'turn_on' ||
+    value === 'turn_off' ||
+    value === 'set_volume' ||
+    value === 'play_station' ||
+    value === 'play_playlist';
+
+  const parseScheduleDays = (raw: unknown): number[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const unique = Array.from(
+      new Set(
+        raw
+          .map((d) => (typeof d === 'number' ? Math.round(d) : Number.NaN))
+          .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+      )
+    ).sort((a, b) => a - b);
+    return unique.length > 0 ? unique : null;
+  };
+
+  const isValidScheduleTime = (raw: unknown): raw is string =>
+    typeof raw === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.trim());
+
+  app.get('/api/schedules', requireAdminAuth, (_req: Request, res: Response) => {
+    res.json({
+      rules: store.getScheduleRules(),
+      config: store.getScheduleConfig(),
+      status: scheduleEngine.getStatus(),
+    });
+  });
+
+  app.put('/api/schedules/config', requireAdminAuth, (req: Request, res: Response) => {
+    const patch: Partial<{ timezone: string; defaultOnSource: ScheduleDefaultOnSource }> = {};
+
+    if (req.body?.timezone !== undefined) {
+      const tz = sanitizeText(req.body.timezone, 80);
+      if (!isValidIanaTimezone(tz)) {
+        res.status(400).json({ error: 'Please select a valid IANA timezone (e.g. Europe/Amsterdam).' });
+        return;
+      }
+      patch.timezone = tz;
+    }
+
+    if (req.body?.defaultOnSource !== undefined) {
+      const src = req.body.defaultOnSource;
+      if (!src || typeof src !== 'object') {
+        res.status(400).json({ error: 'Invalid defaultOnSource payload.' });
+        return;
+      }
+      if (src.type === 'none') {
+        patch.defaultOnSource = { type: 'none' };
+      } else if (src.type === 'station') {
+        const stationId = sanitizeText(src.stationId, 80);
+        if (!stationId || !store.getStationById(stationId)) {
+          res.status(400).json({ error: 'Selected default Turn-On station was not found.' });
+          return;
+        }
+        patch.defaultOnSource = { type: 'station', stationId };
+      } else if (src.type === 'playlist') {
+        const uriCheck = normalizeSpotifyUri(sanitizeText(src.playlistUri, 256));
+        if (!uriCheck.ok) {
+          res.status(400).json({ error: uriCheck.error });
+          return;
+        }
+        patch.defaultOnSource = {
+          type: 'playlist',
+          playlistUri: uriCheck.uri,
+          playlistName: sanitizeText(src.playlistName, 120) || undefined,
+          playlistCoverUrl:
+            typeof src.playlistCoverUrl === 'string' && src.playlistCoverUrl.startsWith('https://')
+              ? sanitizeText(src.playlistCoverUrl, 512)
+              : undefined,
+          shuffle: Boolean(src.shuffle),
+        };
+      } else {
+        res.status(400).json({ error: 'defaultOnSource.type must be none, station, or playlist.' });
+        return;
+      }
+    }
+
+    const config = store.updateScheduleConfig(patch);
+    const status = scheduleEngine.getStatus();
+    scheduleEngine.broadcastStatus();
+    res.json({ config, status });
+  });
+
+  app.post('/api/schedules/power', requireAdminAuth, async (req: Request, res: Response) => {
+    const action = req.body?.action;
+    if (action === 'turn_on') {
+      const playDefault = Boolean(req.body?.playDefaultSource);
+      await scheduleEngine.turnOnAndUnlock({
+        label: 'Admin Override',
+        playDefaultSource: playDefault,
+      });
+      res.json({ ok: true, status: scheduleEngine.getStatus(), state: audioController.getState() });
+      return;
+    }
+    if (action === 'turn_off') {
+      await scheduleEngine.startFadeOutAndLockOff('Manual Admin Shutoff');
+      res.json({ ok: true, status: scheduleEngine.getStatus(), state: audioController.getState() });
+      return;
+    }
+    res.status(400).json({ error: 'action must be turn_on or turn_off.' });
+  });
+
+  app.post('/api/schedules', requireAdminAuth, (req: Request, res: Response) => {
+    const name = sanitizeText(req.body?.name, 80);
+    const time = sanitizeText(req.body?.time, 8);
+    const days = parseScheduleDays(req.body?.days);
+    const action = req.body?.action;
+    const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
+
+    if (!name) {
+      res.status(400).json({ error: 'Schedule name is required.' });
+      return;
+    }
+    if (!isValidScheduleTime(time)) {
+      res.status(400).json({ error: 'Time must be in 24-hour HH:MM format.' });
+      return;
+    }
+    if (!days) {
+      res.status(400).json({ error: 'Select at least one day of the week.' });
+      return;
+    }
+    if (!isValidScheduleAction(action)) {
+      res.status(400).json({ error: 'Invalid schedule action.' });
+      return;
+    }
+
+    const maxVolume = store.getSettings().maxVolume;
+    let targetVolume: number | undefined;
+    let stationId: string | undefined;
+    let playlistUri: string | undefined;
+    let playlistName: string | undefined;
+    let playlistCoverUrl: string | undefined;
+    let shuffle: boolean | undefined;
+    let useDefaultOnSource: boolean | undefined;
+
+    if (action === 'set_volume') {
+      const rawVol = typeof req.body?.targetVolume === 'number' ? req.body.targetVolume : Number.NaN;
+      if (!Number.isFinite(rawVol)) {
+        res.status(400).json({ error: 'targetVolume is required for volume schedules.' });
+        return;
+      }
+      targetVolume = Math.max(0, Math.min(maxVolume, Math.round(rawVol)));
+    } else if (action === 'play_station') {
+      stationId = sanitizeText(req.body?.stationId, 80);
+      if (!stationId || !store.getStationById(stationId)) {
+        res.status(400).json({ error: 'Please select a valid radio station.' });
+        return;
+      }
+    } else if (action === 'play_playlist') {
+      const uriCheck = normalizeSpotifyUri(sanitizeText(req.body?.playlistUri, 256));
+      if (!uriCheck.ok) {
+        res.status(400).json({ error: uriCheck.error });
+        return;
+      }
+      playlistUri = uriCheck.uri;
+      playlistName = sanitizeText(req.body?.playlistName, 120) || undefined;
+      playlistCoverUrl =
+        typeof req.body?.playlistCoverUrl === 'string' && req.body.playlistCoverUrl.startsWith('https://')
+          ? sanitizeText(req.body.playlistCoverUrl, 512)
+          : undefined;
+      shuffle = Boolean(req.body?.shuffle);
+    } else if (action === 'turn_on') {
+      useDefaultOnSource = req.body?.useDefaultOnSource !== false;
+      if (!useDefaultOnSource) {
+        const candidateStation = sanitizeText(req.body?.stationId, 80);
+        const candidateUri = sanitizeText(req.body?.playlistUri, 256);
+        if (candidateStation && store.getStationById(candidateStation)) {
+          stationId = candidateStation;
+        } else if (candidateUri) {
+          const uriCheck = normalizeSpotifyUri(candidateUri);
+          if (!uriCheck.ok) {
+            res.status(400).json({ error: uriCheck.error });
+            return;
+          }
+          playlistUri = uriCheck.uri;
+          playlistName = sanitizeText(req.body?.playlistName, 120) || undefined;
+          playlistCoverUrl =
+            typeof req.body?.playlistCoverUrl === 'string' &&
+            req.body.playlistCoverUrl.startsWith('https://')
+              ? sanitizeText(req.body.playlistCoverUrl, 512)
+              : undefined;
+          shuffle = Boolean(req.body?.shuffle);
+        }
+      }
+    }
+
+    const rule = store.addScheduleRule({
+      id: `sch-${crypto.randomBytes(5).toString('hex')}`,
+      name,
+      enabled,
+      days,
+      time,
+      action,
+      targetVolume,
+      stationId,
+      playlistUri,
+      playlistName,
+      playlistCoverUrl,
+      shuffle,
+      useDefaultOnSource,
+    });
+
+    const rules = store.getScheduleRules();
+    const status = scheduleEngine.getStatus();
+    scheduleEngine.broadcastSchedules();
+    scheduleEngine.broadcastStatus();
+    res.status(201).json({ rule, rules, status });
+  });
+
+  app.put('/api/schedules/:id', requireAdminAuth, (req: Request, res: Response) => {
+    const id = sanitizeText(req.params.id, 80);
+    const existing = store.getScheduleRuleById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Schedule rule not found.' });
+      return;
+    }
+
+    const name = sanitizeText(req.body?.name ?? existing.name, 80);
+    const time = sanitizeText(req.body?.time ?? existing.time, 8);
+    const days = req.body?.days !== undefined ? parseScheduleDays(req.body.days) : existing.days;
+    const action = req.body?.action !== undefined ? req.body.action : existing.action;
+    const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : existing.enabled;
+
+    if (!name) {
+      res.status(400).json({ error: 'Schedule name is required.' });
+      return;
+    }
+    if (!isValidScheduleTime(time)) {
+      res.status(400).json({ error: 'Time must be in 24-hour HH:MM format.' });
+      return;
+    }
+    if (!days || days.length === 0) {
+      res.status(400).json({ error: 'Select at least one day of the week.' });
+      return;
+    }
+    if (!isValidScheduleAction(action)) {
+      res.status(400).json({ error: 'Invalid schedule action.' });
+      return;
+    }
+
+    const maxVolume = store.getSettings().maxVolume;
+    let targetVolume: number | undefined;
+    let stationId: string | undefined;
+    let playlistUri: string | undefined;
+    let playlistName: string | undefined;
+    let playlistCoverUrl: string | undefined;
+    let shuffle: boolean | undefined;
+    let useDefaultOnSource: boolean | undefined;
+
+    if (action === 'set_volume') {
+      const rawVol =
+        typeof req.body?.targetVolume === 'number'
+          ? req.body.targetVolume
+          : existing.targetVolume ?? store.getSettings().defaultVolume;
+      targetVolume = Math.max(0, Math.min(maxVolume, Math.round(rawVol)));
+    } else if (action === 'play_station') {
+      stationId = sanitizeText(req.body?.stationId ?? existing.stationId ?? '', 80);
+      if (!stationId || !store.getStationById(stationId)) {
+        res.status(400).json({ error: 'Please select a valid radio station.' });
+        return;
+      }
+    } else if (action === 'play_playlist') {
+      const uriCheck = normalizeSpotifyUri(
+        sanitizeText(req.body?.playlistUri ?? existing.playlistUri ?? '', 256)
+      );
+      if (!uriCheck.ok) {
+        res.status(400).json({ error: uriCheck.error });
+        return;
+      }
+      playlistUri = uriCheck.uri;
+      playlistName =
+        sanitizeText(req.body?.playlistName ?? existing.playlistName ?? '', 120) || undefined;
+      const rawCover =
+        req.body?.playlistCoverUrl !== undefined
+          ? sanitizeText(req.body.playlistCoverUrl, 512)
+          : existing.playlistCoverUrl;
+      playlistCoverUrl = rawCover && rawCover.startsWith('https://') ? rawCover : undefined;
+      shuffle = typeof req.body?.shuffle === 'boolean' ? req.body.shuffle : Boolean(existing.shuffle);
+    } else if (action === 'turn_on') {
+      useDefaultOnSource =
+        req.body?.useDefaultOnSource !== undefined
+          ? req.body.useDefaultOnSource !== false
+          : existing.useDefaultOnSource !== false;
+      if (!useDefaultOnSource) {
+        const candidateStation = sanitizeText(req.body?.stationId ?? existing.stationId ?? '', 80);
+        const candidateUri = sanitizeText(req.body?.playlistUri ?? existing.playlistUri ?? '', 256);
+        if (candidateStation && store.getStationById(candidateStation)) {
+          stationId = candidateStation;
+        } else if (candidateUri) {
+          const uriCheck = normalizeSpotifyUri(candidateUri);
+          if (!uriCheck.ok) {
+            res.status(400).json({ error: uriCheck.error });
+            return;
+          }
+          playlistUri = uriCheck.uri;
+          playlistName =
+            sanitizeText(req.body?.playlistName ?? existing.playlistName ?? '', 120) || undefined;
+          const rawCover =
+            req.body?.playlistCoverUrl !== undefined
+              ? sanitizeText(req.body.playlistCoverUrl, 512)
+              : existing.playlistCoverUrl;
+          playlistCoverUrl = rawCover && rawCover.startsWith('https://') ? rawCover : undefined;
+          shuffle =
+            typeof req.body?.shuffle === 'boolean' ? req.body.shuffle : Boolean(existing.shuffle);
+        }
+      }
+    }
+
+    const updated = store.updateScheduleRule(id, {
+      name,
+      enabled,
+      days,
+      time,
+      action,
+      targetVolume,
+      stationId,
+      playlistUri,
+      playlistName,
+      playlistCoverUrl,
+      shuffle,
+      useDefaultOnSource,
+      // Clear lastTriggeredKey if time/days changed so an edited rule can run again today
+      ...(time !== existing.time || days.join(',') !== existing.days.join(',')
+        ? { lastTriggeredKey: null }
+        : {}),
+    });
+
+    const rules = store.getScheduleRules();
+    const status = scheduleEngine.getStatus();
+    scheduleEngine.broadcastSchedules();
+    scheduleEngine.broadcastStatus();
+    res.json({ rule: updated, rules, status });
+  });
+
+  app.delete('/api/schedules/:id', requireAdminAuth, (req: Request, res: Response) => {
+    const id = sanitizeText(req.params.id, 80);
+    const deleted = store.deleteScheduleRule(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Schedule rule not found.' });
+      return;
+    }
+    const rules = store.getScheduleRules();
+    const status = scheduleEngine.getStatus();
+    scheduleEngine.broadcastSchedules();
+    scheduleEngine.broadcastStatus();
+    res.json({ ok: true, rules, status });
+  });
+
+  app.post('/api/schedules/:id/run', requireAdminAuth, async (req: Request, res: Response) => {
+    const id = sanitizeText(req.params.id, 80);
+    const rule = store.getScheduleRuleById(id);
+    if (!rule) {
+      res.status(404).json({ error: 'Schedule rule not found.' });
+      return;
+    }
+    const result = await scheduleEngine.executeRule(rule, { manualTest: true });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'Could not run schedule rule.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      status: scheduleEngine.getStatus(),
+      state: audioController.getState(),
+    });
   });
 
   const httpServer = http.createServer(app);
@@ -2067,6 +2767,7 @@ async function startServer(): Promise<void> {
   });
 
   const gracefulExit = () => {
+    scheduleEngine.stop();
     soloistClient.shutdown();
     audioController.shutdown();
     httpServer.close(() => process.exit(0));

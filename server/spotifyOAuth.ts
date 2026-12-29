@@ -652,6 +652,7 @@ interface SpotifyApiTrackItem {
   id?: string;
   name?: string;
   uri?: string;
+  duration_ms?: number;
   artists?: Array<{ name?: string }>;
   album?: { name?: string; images?: Array<{ url?: string }> };
   show?: { name?: string; images?: Array<{ url?: string }> };
@@ -753,6 +754,7 @@ export async function fetchSpotifyQueueViaWebApi(
   contextUri?: string;
   isPlaying?: boolean;
   deviceName?: string;
+  progress?: { positionMs: number; durationMs: number; syncedAt: number };
   contextMismatch?: boolean;
   filteredToPlaylist?: boolean;
 }> {
@@ -790,20 +792,34 @@ export async function fetchSpotifyQueueViaWebApi(
   let playerContextUri: string | undefined;
   let isPlaying: boolean | undefined;
   let deviceName: string | undefined;
+  let playerProgressMs: number | undefined;
+  let playerDurationMs: number | undefined;
 
   if (playerResp && playerResp.ok && playerResp.status !== 204) {
     try {
       const playerJson = (await playerResp.json()) as {
         shuffle_state?: boolean;
         is_playing?: boolean;
+        progress_ms?: number | null;
         context?: { uri?: string } | null;
         device?: { name?: string } | null;
+        item?: { duration_ms?: number } | null;
       };
       if (typeof playerJson.shuffle_state === 'boolean') {
         shuffle = playerJson.shuffle_state;
       }
       if (typeof playerJson.is_playing === 'boolean') {
         isPlaying = playerJson.is_playing;
+      }
+      if (typeof playerJson.progress_ms === 'number' && Number.isFinite(playerJson.progress_ms)) {
+        playerProgressMs = Math.max(0, Math.round(playerJson.progress_ms));
+      }
+      if (
+        typeof playerJson.item?.duration_ms === 'number' &&
+        Number.isFinite(playerJson.item.duration_ms) &&
+        playerJson.item.duration_ms > 0
+      ) {
+        playerDurationMs = Math.round(playerJson.item.duration_ms);
       }
       if (typeof playerJson.context?.uri === 'string' && playerJson.context.uri.trim()) {
         playerContextUri = playerJson.context.uri.trim();
@@ -815,6 +831,22 @@ export async function fetchSpotifyQueueViaWebApi(
       // Ignore optional player state parse error
     }
   }
+
+  const fallbackQueueDur =
+    typeof data.currently_playing?.duration_ms === 'number' &&
+    Number.isFinite(data.currently_playing.duration_ms) &&
+    data.currently_playing.duration_ms > 0
+      ? Math.round(data.currently_playing.duration_ms)
+      : undefined;
+  const resolvedDurationMs = playerDurationMs ?? fallbackQueueDur;
+  const progress =
+    resolvedDurationMs && resolvedDurationMs > 0 && playerProgressMs !== undefined
+      ? {
+          positionMs: Math.min(resolvedDurationMs, playerProgressMs),
+          durationMs: resolvedDurationMs,
+          syncedAt: Date.now(),
+        }
+      : undefined;
 
   const expectedPlaylistUri = extractPlaylistIdFromUri(options?.expectedContextUri)
     ? options?.expectedContextUri?.trim()
@@ -916,6 +948,7 @@ export async function fetchSpotifyQueueViaWebApi(
         contextUri: playerContextUri || activePlaylistUri,
         isPlaying,
         deviceName,
+        progress,
         contextMismatch: false,
         filteredToPlaylist: true,
       };
@@ -929,6 +962,7 @@ export async function fetchSpotifyQueueViaWebApi(
     contextUri: playerContextUri,
     isPlaying,
     deviceName,
+    progress,
     contextMismatch: false,
     filteredToPlaylist: false,
   };
@@ -938,12 +972,25 @@ export async function playPlaylistViaSpotifyWebApi(
   sessionId: string | undefined,
   contextUri: string,
   preferredDeviceName: string,
-  options?: { shuffle?: boolean }
+  options?: { shuffle?: boolean; wakeUpReceiver?: () => Promise<boolean> }
 ): Promise<{ deviceName: string; deviceId: string; shuffleApplied: boolean }> {
-  const { device, availableNames } = await resolveRaspberryPiDevice(
+  let { device, availableNames } = await resolveRaspberryPiDevice(
     sessionId,
     preferredDeviceName
   );
+
+  // If Soloist is idle on the Raspberry Pi, Spotify's cloud device list may omit it
+  // until Soloist wakes up via local transfer — attempt one wake-up and re-check.
+  if (!device && options?.wakeUpReceiver) {
+    const woke = await options.wakeUpReceiver().catch(() => false);
+    if (woke) {
+      await sleep(1100);
+      const retryLookup = await resolveRaspberryPiDevice(sessionId, preferredDeviceName);
+      device = retryLookup.device;
+      availableNames = retryLookup.availableNames;
+    }
+  }
+
   if (!device) {
     throw new Error(buildPiOfflineError(preferredDeviceName, availableNames));
   }

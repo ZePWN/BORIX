@@ -21,6 +21,8 @@ interface SoloistEntityItem {
       }
     | string;
   cover_url?: string;
+  duration_ms?: number;
+  duration?: number;
   decorations?: {
     identity?: {
       name?: string;
@@ -29,6 +31,11 @@ interface SoloistEntityItem {
       artists?: Array<{ name?: string }> | string[];
       parent?: { name?: string };
       album?: { name?: string } | string;
+      duration_ms?: number;
+    };
+    playback?: {
+      duration_ms?: number;
+      duration?: number;
     };
     visual_identity?: {
       image_url?: string;
@@ -47,6 +54,12 @@ interface SoloistQueueEntry {
   track?: SoloistEntityItem;
 }
 
+interface SoloistPositionPayload {
+  position_ms?: number;
+  timestamp_ms?: number;
+  speed?: number;
+}
+
 interface SoloistIncomingMessage {
   type?: string;
   event?: string;
@@ -59,6 +72,10 @@ interface SoloistIncomingMessage {
   volume?: number;
   shuffle?: boolean;
   shuffle_state?: boolean;
+  position?: SoloistPositionPayload | number;
+  position_ms?: number;
+  duration_ms?: number;
+  timestamp_ms?: number;
   options?: {
     shuffle?: boolean;
     repeat?: string;
@@ -134,10 +151,12 @@ function extractEntityMetadata(item?: SoloistEntityItem): {
   artist?: string;
   album?: string;
   coverUrl?: string;
+  durationMs?: number;
 } {
   if (!item) return {};
 
   const identity = item.decorations?.identity;
+  const playback = item.decorations?.playback;
   const visual = item.decorations?.visual_identity;
 
   const title =
@@ -173,12 +192,83 @@ function extractEntityMetadata(item?: SoloistEntityItem): {
     visual?.images?.[0]?.url ||
     visual?.images?.[0]?.uri;
 
+  const durationCandidate =
+    item.duration_ms ??
+    playback?.duration_ms ??
+    identity?.duration_ms ??
+    item.duration ??
+    playback?.duration;
+  const durationMs =
+    typeof durationCandidate === 'number' &&
+    Number.isFinite(durationCandidate) &&
+    durationCandidate > 0
+      ? Math.round(durationCandidate)
+      : undefined;
+
   return {
     uri: item.uri?.trim() || undefined,
     title,
     artist,
     album,
     coverUrl: normalizeImageUrl(coverCandidate),
+    durationMs,
+  };
+}
+
+function extractTiming(
+  msg: SoloistIncomingMessage,
+  itemDurationMs?: number,
+  isPlaying?: boolean
+): { positionMs?: number; durationMs?: number; syncedAt?: number } {
+  const durationCandidate = itemDurationMs ?? msg.duration_ms;
+  const durationMs =
+    typeof durationCandidate === 'number' &&
+    Number.isFinite(durationCandidate) &&
+    durationCandidate > 0
+      ? Math.round(durationCandidate)
+      : undefined;
+
+  const posObj =
+    msg.position && typeof msg.position === 'object' ? msg.position : undefined;
+  const rawPos =
+    typeof posObj?.position_ms === 'number'
+      ? posObj.position_ms
+      : typeof msg.position === 'number'
+        ? msg.position
+        : typeof msg.position_ms === 'number'
+          ? msg.position_ms
+          : undefined;
+
+  if (typeof rawPos !== 'number' || !Number.isFinite(rawPos) || rawPos < 0) {
+    return { durationMs };
+  }
+
+  const now = Date.now();
+  const rawTs =
+    typeof posObj?.timestamp_ms === 'number'
+      ? posObj.timestamp_ms
+      : typeof msg.timestamp_ms === 'number'
+        ? msg.timestamp_ms
+        : undefined;
+  const speed = typeof posObj?.speed === 'number' ? posObj.speed : isPlaying ? 1 : 0;
+
+  let adjustedPos = rawPos;
+  if (
+    speed > 0 &&
+    typeof rawTs === 'number' &&
+    Number.isFinite(rawTs) &&
+    rawTs > 1_000_000_000_000
+  ) {
+    const delta = now - rawTs;
+    if (delta > 0 && delta < 30_000) {
+      adjustedPos = rawPos + delta * speed;
+    }
+  }
+
+  return {
+    positionMs: Math.max(0, Math.round(adjustedPos)),
+    durationMs,
+    syncedAt: now,
   };
 }
 
@@ -239,6 +329,7 @@ class SoloistClient {
   private lastSentVolume: { value: number; at: number } | null = null;
   private lastCurrentTrackUri: string | undefined;
   private pendingErrorWaiters: PendingErrorWaiter[] = [];
+  private authStateReceived = false;
 
   constructor() {
     const wsUrl = getSafeSoloistWsUrl();
@@ -261,13 +352,17 @@ class SoloistClient {
     return { ...this.status };
   }
 
+  public isAuthStateKnown(): boolean {
+    return this.authStateReceived;
+  }
+
   public isReadyForControl(): boolean {
-    return Boolean(
-      this.ws &&
-        this.ws.readyState === WebSocket.OPEN &&
-        this.status.connected &&
-        this.status.authenticated
-    );
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.status.connected) {
+      return false;
+    }
+    // If Soloist explicitly reported logged_in: false, it needs Zeroconf pairing first.
+    // If auth_state hasn't arrived yet, allow attempting the command with error-ack detection.
+    return this.status.authenticated || !this.authStateReceived;
   }
 
   private broadcastStatus(): void {
@@ -302,9 +397,11 @@ class SoloistClient {
       socket.on('open', () => {
         this.status.connected = true;
         this.status.error = null;
+        this.authStateReceived = false;
+        console.log(`[BORIX Soloist] Connected to ${this.status.wsUrl}`);
         this.broadcastStatus();
-        // Hydrate state immediately on connect
-        this.requestState();
+        // Query auth_state first (the only command allowed before login)
+        this.requestAuthState();
       });
 
       socket.on('message', (raw) => {
@@ -327,8 +424,10 @@ class SoloistClient {
         this.status.connected = false;
         this.status.authenticated = false;
         this.status.isActive = false;
+        this.authStateReceived = false;
         this.resolveErrorWaiters('Spotify Soloist WebSocket disconnected.');
         if (wasConnected) {
+          console.log('[BORIX Soloist] WebSocket disconnected; scheduling reconnect.');
           this.broadcastStatus();
         }
         this.scheduleReconnect();
@@ -346,18 +445,25 @@ class SoloistClient {
     this.status.lastEvent = eventType;
 
     if (eventType === 'auth_state') {
-      const isAuthed = Boolean(
-        msg.authenticated ??
-          msg.is_authenticated ??
-          msg.logged_in ??
-          (typeof msg.state === 'string' && msg.state.toLowerCase() === 'authenticated')
-      );
+      this.authStateReceived = true;
+      const rawStateStr = (msg.state || msg.status || '').toLowerCase().trim();
+      const explicitBool = msg.logged_in ?? msg.authenticated ?? msg.is_authenticated;
+      const isAuthed =
+        typeof explicitBool === 'boolean'
+          ? explicitBool
+          : rawStateStr === 'authenticated' || rawStateStr === 'logged_in';
       this.status.authenticated = isAuthed;
+      if (typeof msg.is_active === 'boolean') {
+        this.status.isActive = msg.is_active;
+      } else if (!isAuthed) {
+        this.status.isActive = false;
+      }
+      console.log(
+        `[BORIX Soloist] auth_state: logged_in=${isAuthed}, is_active=${Boolean(this.status.isActive)}`
+      );
       if (isAuthed) {
         this.status.error = null;
         this.requestState();
-      } else {
-        this.status.isActive = false;
       }
       this.broadcastStatus();
       return;
@@ -368,6 +474,12 @@ class SoloistClient {
         msg.message ||
         (typeof msg.error === 'string' ? msg.error : msg.error?.message) ||
         'Spotify Soloist returned an error.';
+      console.warn(`[BORIX Soloist] error event: ${errMsg}`);
+      if (errMsg.toLowerCase().includes('requires authentication') || errMsg.toLowerCase().includes('not logged in')) {
+        this.authStateReceived = true;
+        this.status.authenticated = false;
+        this.status.isActive = false;
+      }
       this.status.error = errMsg;
       this.resolveErrorWaiters(errMsg);
       this.broadcastStatus();
@@ -410,6 +522,24 @@ class SoloistClient {
       return;
     }
 
+    if (eventType === 'position_sync') {
+      const meta = extractEntityMetadata(msg.item || msg.track);
+      const timing = extractTiming(
+        msg,
+        meta.durationMs,
+        audioController.getState().status === 'playing'
+      );
+      if (timing.positionMs !== undefined) {
+        audioController.handleSpotifyEvent({
+          event: 'position_sync',
+          positionMs: timing.positionMs,
+          durationMs: timing.durationMs,
+          syncedAt: timing.syncedAt,
+        });
+      }
+      return;
+    }
+
     if (
       eventType === 'playback_state' ||
       eventType === 'playback_changed' ||
@@ -444,6 +574,7 @@ class SoloistClient {
       ) {
         this.status.authenticated = true;
         this.status.isActive = msg.is_active !== false;
+        const timing = extractTiming(msg, meta.durationMs, true);
         audioController.handleSpotifyEvent({
           event: 'playing',
           title: meta.title,
@@ -453,6 +584,9 @@ class SoloistClient {
           shuffle: shuffleVal,
           contextUri: msg.context?.uri,
           contextName,
+          positionMs: timing.positionMs,
+          durationMs: timing.durationMs,
+          syncedAt: timing.syncedAt,
         });
         // Keep Soloist queue fresh when tracks or contexts change
         if (eventType === 'track_changed' || eventType === 'context_changed') {
@@ -460,6 +594,7 @@ class SoloistClient {
         }
       } else if (playbackStatus === 'paused') {
         this.status.authenticated = true;
+        const timing = extractTiming(msg, meta.durationMs, false);
         audioController.handleSpotifyEvent({
           event: 'paused',
           title: meta.title,
@@ -469,6 +604,9 @@ class SoloistClient {
           shuffle: shuffleVal,
           contextUri: msg.context?.uri,
           contextName,
+          positionMs: timing.positionMs,
+          durationMs: timing.durationMs,
+          syncedAt: timing.syncedAt,
         });
       } else if (playbackStatus === 'stopped' || playbackStatus === 'idle' || msg.is_active === false) {
         this.status.isActive = false;
@@ -611,6 +749,10 @@ class SoloistClient {
 
   public setShuffleWithAck(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
     return this.sendCommandWithAck({ command: 'set_shuffle', enabled }, 350);
+  }
+
+  public requestAuthState(): boolean {
+    return this.sendCommand({ command: 'get_auth_state' });
   }
 
   public requestState(): boolean {

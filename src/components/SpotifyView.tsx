@@ -15,12 +15,14 @@ import {
 import type {
   AudioSettings,
   PlaybackState,
+  ScheduleStatus,
   SoloistStatus,
   SpotifyOAuthStatus,
   SpotifyPlaylistPreset,
   SpotifyWebPlaylist,
 } from '../shared/types';
 import { borixApi } from '../lib/api';
+import { SchedulePowerBanner } from './SchedulePowerBanner';
 
 const SPOTIFY_HERO_IMAGE = '/src/assets/images/spotify_hifi_receiver_1797887793626.jpg';
 
@@ -33,6 +35,8 @@ interface SpotifyViewProps {
   sessionToken: string | null;
   isAdmin: boolean;
   canAccessBackOffice: boolean;
+  scheduleStatus: ScheduleStatus;
+  onAdminTurnOnOverride: () => void;
   onOpenBackOfficeSpotify: () => void;
   onSpotifyPlaylistsUpdated: (next: SpotifyPlaylistPreset[]) => void;
   onPlaybackUpdated: (next: PlaybackState) => void;
@@ -50,6 +54,8 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
   sessionToken,
   isAdmin,
   canAccessBackOffice,
+  scheduleStatus,
+  onAdminTurnOnOverride,
   onOpenBackOfficeSpotify,
   onSpotifyPlaylistsUpdated,
   onPlaybackUpdated,
@@ -57,6 +63,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
   onReturnToRadio,
   onNotify,
 }) => {
+  const isLockedBySchedule = !isAdmin && scheduleStatus.powerOffLocked;
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [userPlaylists, setUserPlaylists] = useState<SpotifyWebPlaylist[]>([]);
   const [loadingPlaylists, setLoadingPlaylists] = useState(false);
@@ -158,6 +165,12 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
   return (
     <div className="space-y-6">
+      <SchedulePowerBanner
+        scheduleStatus={scheduleStatus}
+        isAdmin={isAdmin}
+        onAdminTurnOnOverride={onAdminTurnOnOverride}
+      />
+
       {/* Editorial Hardware Hero Banner */}
       <section className="relative rounded-xl overflow-hidden border border-[#DFD8CA] dark:border-[#2E2924] bg-[#1A1714]">
         <div className="relative h-60 sm:h-68 w-full">
@@ -302,7 +315,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
                       <button
                         type="button"
-                        disabled={playBusy}
+                        disabled={playBusy || isLockedBySchedule}
                         onClick={() =>
                           void handlePlayPlaylist({
                             uri: preset.uri,
@@ -310,7 +323,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
                             coverUrl: preset.coverUrl,
                           })
                         }
-                        className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                       >
                         <Play className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
                         <span>Play</span>
@@ -460,7 +473,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
                           <button
                             type="button"
-                            disabled={playBusy}
+                            disabled={playBusy || isLockedBySchedule}
                             onClick={() =>
                               void handlePlayPlaylist({
                                 uri: playlist.uri,
@@ -468,7 +481,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
                                 coverUrl: playlist.coverUrl,
                               })
                             }
-                            className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                            className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                           >
                             <Play className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
                             <span>Play</span>
@@ -543,6 +556,26 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
               <dt className="text-[#6B6257] dark:text-[#A1978A]">Soloist WebSocket</dt>
               <dd className="font-mono text-[#1C1917] dark:text-[#F5F1EA]">
                 {soloist.connected ? 'Connected' : soloist.wsUrl}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <dt className="text-[#6B6257] dark:text-[#A1978A]">Soloist Pairing</dt>
+              <dd
+                className={`font-medium text-right ${
+                  soloist.connected && soloist.authenticated
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : soloist.connected
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-[#6B6257] dark:text-[#A1978A]'
+                }`}
+              >
+                {soloist.connected && soloist.authenticated
+                  ? soloist.isActive
+                    ? 'Paired · Active'
+                    : 'Paired & Ready'
+                  : soloist.connected
+                    ? `Select "${settings.spotifyDeviceName}" in Spotify app once`
+                    : 'Daemon offline'}
               </dd>
             </div>
             <div className="flex items-center justify-between gap-2">

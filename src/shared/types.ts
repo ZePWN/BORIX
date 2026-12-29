@@ -32,6 +32,9 @@ export interface AudioSettings {
   maxVolume: number;
   preferredQuality: StreamQuality;
   autoTakeoverSpotify: boolean;
+  spotifyCrossfadeSeconds: number;
+  spotifyReshuffleLimit: number;
+  spotifyReshuffleWindowMinutes: number;
 }
 
 export interface TrackMetadata {
@@ -68,6 +71,12 @@ export interface SpotifySessionInfo {
   lastEventAt?: string;
 }
 
+export interface TrackProgress {
+  positionMs: number;
+  durationMs: number;
+  syncedAt: number;
+}
+
 export interface PlaybackState {
   source: PlaybackSource;
   status: PlaybackStatus;
@@ -79,6 +88,7 @@ export interface PlaybackState {
   driverMode: AudioDriverMode;
   activeAlsaDevice: string;
   track: TrackMetadata | null;
+  trackProgress: TrackProgress | null;
   spotify: SpotifySessionInfo;
   queue: QueueTrack[];
   history: QueueTrack[];
@@ -172,6 +182,82 @@ export interface SpotifyOAuthStatus {
   product?: string;
 }
 
+export interface SpotifyReshuffleQuota {
+  limit: number;
+  windowMinutes: number;
+  used: number;
+  remaining: number;
+  windowStartedAt: number | null;
+  resetsAt: number | null;
+  serverNow: number;
+}
+
+export type ScheduleActionType =
+  | 'turn_on'
+  | 'turn_off'
+  | 'set_volume'
+  | 'play_station'
+  | 'play_playlist';
+
+export interface ScheduleDefaultOnSource {
+  type: 'none' | 'station' | 'playlist';
+  stationId?: string;
+  playlistUri?: string;
+  playlistName?: string;
+  playlistCoverUrl?: string;
+  shuffle?: boolean;
+}
+
+export interface ScheduleRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  days: number[]; // 0 = Sun, 1 = Mon, ... 6 = Sat
+  time: string; // 24-hour "HH:MM"
+  action: ScheduleActionType;
+  targetVolume?: number;
+  stationId?: string;
+  playlistUri?: string;
+  playlistName?: string;
+  playlistCoverUrl?: string;
+  shuffle?: boolean;
+  useDefaultOnSource?: boolean;
+  lastTriggeredKey?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScheduleConfig {
+  timezone: string;
+  defaultOnSource: ScheduleDefaultOnSource;
+  powerOffLocked: boolean;
+  lockedRuleName: string | null;
+  lockedAt: string | null;
+}
+
+export interface ScheduleNextEvent {
+  ruleId: string;
+  ruleName: string;
+  action: ScheduleActionType;
+  dayLabel: string;
+  time: string;
+  localTimeLabel: string;
+}
+
+export interface ScheduleStatus {
+  powerOffLocked: boolean;
+  lockedRuleName: string | null;
+  fadeOutActive: boolean;
+  fadeOutSecondsLeft: number;
+  activeTimezone: string;
+  serverTimezone: string;
+  defaultOnSource: ScheduleDefaultOnSource;
+  nextEvent: ScheduleNextEvent | null;
+  nextTurnOn: ScheduleNextEvent | null;
+  lastError: string | null;
+  lastExecutedLabel: string | null;
+}
+
 export interface BorixBootstrapPayload {
   state: PlaybackState;
   stations: Station[];
@@ -180,4 +266,7 @@ export interface BorixBootstrapPayload {
   auth: AdminAuthStatus;
   soloist: SoloistStatus;
   spotifyOAuth: SpotifyOAuthStatus;
+  reshuffleQuota: SpotifyReshuffleQuota;
+  schedules: ScheduleRule[];
+  scheduleStatus: ScheduleStatus;
 }

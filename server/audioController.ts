@@ -10,6 +10,7 @@ import type {
   Station,
   StreamQuality,
   TrackMetadata,
+  TrackProgress,
 } from '../src/shared/types.ts';
 import { isValidAlsaDevice } from './security.ts';
 import { store } from './store.ts';
@@ -23,6 +24,7 @@ interface RadioParadiseNowPlaying {
   year?: string | number;
   cover?: string;
   cover_med?: string;
+  time?: number | string;
 }
 
 interface RadioParadiseBlockSong {
@@ -34,6 +36,8 @@ interface RadioParadiseBlockSong {
   year?: string | number;
   cover?: string;
   cover_med?: string;
+  duration?: number | string;
+  elapsed?: number | string;
 }
 
 interface RadioParadiseBlockResponse {
@@ -46,6 +50,7 @@ const PREVIEW_SPOTIFY_TRACKS: Array<{
   title: string;
   artist: string;
   album: string;
+  durationMs: number;
   coverUrl?: string;
 }> = [
   {
@@ -53,30 +58,35 @@ const PREVIEW_SPOTIFY_TRACKS: Array<{
     title: 'Time (You and I)',
     artist: 'Khruangbin',
     album: 'Mordechai',
+    durationMs: 342_000,
   },
   {
     id: 'preview-sp-2',
     title: 'So We Won\'t Forget',
     artist: 'Khruangbin',
     album: 'Mordechai',
+    durationMs: 248_000,
   },
   {
     id: 'preview-sp-3',
     title: 'Feels Like We Only Go Backwards',
     artist: 'Tame Impala',
     album: 'Lonerism',
+    durationMs: 192_000,
   },
   {
     id: 'preview-sp-4',
     title: 'Redbone',
     artist: 'Childish Gambino',
     album: 'Awaken, My Love!',
+    durationMs: 326_000,
   },
   {
     id: 'preview-sp-5',
     title: 'White Ferrari',
     artist: 'Frank Ocean',
     album: 'Blonde',
+    durationMs: 248_000,
   },
 ];
 
@@ -172,6 +182,7 @@ export class AudioController {
       driverMode,
       activeAlsaDevice: initialAlsa,
       track: null,
+      trackProgress: null,
       spotify: {
         connected: false,
         deviceName: settings.spotifyDeviceName,
@@ -214,10 +225,24 @@ export class AudioController {
     return {
       ...this.state,
       track: this.state.track ? { ...this.state.track } : null,
+      trackProgress: this.state.trackProgress ? { ...this.state.trackProgress } : null,
       spotify: { ...this.state.spotify },
       queue: this.state.queue.map((item) => ({ ...item })),
       history: this.state.history.map((item) => ({ ...item })),
       channelArt: { ...this.channelArt },
+    };
+  }
+
+  private freezeCurrentProgress(): void {
+    const cur = this.state.trackProgress;
+    if (!cur || cur.durationMs <= 0) return;
+    const now = Date.now();
+    const elapsedSinceSync =
+      this.state.status === 'playing' ? Math.max(0, now - cur.syncedAt) : 0;
+    this.state.trackProgress = {
+      positionMs: Math.max(0, Math.min(cur.durationMs, Math.round(cur.positionMs + elapsedSinceSync))),
+      durationMs: cur.durationMs,
+      syncedAt: now,
     };
   }
 
@@ -546,14 +571,14 @@ export class AudioController {
 
       // Record previous track into rolling history when song changes
       const prevTrack = this.state.track;
-      if (
+      const trackChanged = Boolean(
         prevTrack &&
-        prevTrack.title &&
-        prevTrack.artist &&
-        (prevTrack.title.toLowerCase() !== nextTitle.toLowerCase() ||
-          prevTrack.artist.toLowerCase() !== nextArtist.toLowerCase()) &&
-        prevTrack.artist !== station.name
-      ) {
+          prevTrack.title &&
+          prevTrack.artist &&
+          (prevTrack.title.toLowerCase() !== nextTitle.toLowerCase() ||
+            prevTrack.artist.toLowerCase() !== nextArtist.toLowerCase())
+      );
+      if (trackChanged && prevTrack && prevTrack.artist !== station.name) {
         this.pushHistoryTrack(prevTrack);
       }
 
@@ -566,6 +591,14 @@ export class AudioController {
         bitrateLabel: quality === 'flac' && station.flacStreamUrl ? 'FLAC Lossless' : '320 kbps AAC',
         updatedAt: new Date().toISOString(),
       };
+
+      const remainingSecRaw =
+        data.time !== undefined && data.time !== null ? Number(data.time) : NaN;
+      const remainingMs =
+        Number.isFinite(remainingSecRaw) && remainingSecRaw >= 0
+          ? Math.round(remainingSecRaw * 1000)
+          : null;
+      let resolvedRpProgress: TrackProgress | null = null;
 
       // Parse upcoming & preceding songs from Radio Paradise block feed
       if (blockRes && blockRes.ok) {
@@ -606,6 +639,27 @@ export class AudioController {
           );
 
           if (matchIdx !== -1) {
+            const matchedSong = songs[matchIdx];
+            const rawDur =
+              matchedSong.duration !== undefined && matchedSong.duration !== null
+                ? Number(matchedSong.duration)
+                : NaN;
+            if (Number.isFinite(rawDur) && rawDur > 0) {
+              // Radio Paradise block durations are in milliseconds (e.g. 245000); guard against seconds
+              const durationMs = Math.round(rawDur >= 10_000 ? rawDur : rawDur * 1000);
+              if (durationMs > 0) {
+                const positionMs =
+                  remainingMs !== null
+                    ? Math.max(0, Math.min(durationMs, durationMs - remainingMs))
+                    : 0;
+                resolvedRpProgress = {
+                  positionMs,
+                  durationMs,
+                  syncedAt: Date.now(),
+                };
+              }
+            }
+
             const upcoming = songs.slice(matchIdx + 1).map(toQueueTrack);
             this.state.queue = upcoming;
             this.state.queueSourceNote =
@@ -641,6 +695,23 @@ export class AudioController {
         }
       }
 
+      if (resolvedRpProgress) {
+        this.state.trackProgress = resolvedRpProgress;
+      } else if (trackChanged) {
+        this.state.trackProgress = null;
+      } else if (
+        remainingMs !== null &&
+        this.state.trackProgress &&
+        this.state.trackProgress.durationMs > 0
+      ) {
+        const dur = this.state.trackProgress.durationMs;
+        this.state.trackProgress = {
+          positionMs: Math.max(0, Math.min(dur, dur - remainingMs)),
+          durationMs: dur,
+          syncedAt: Date.now(),
+        };
+      }
+
       this.emitState();
     } catch {
       // Keep existing track info silently if metadata fetch times out
@@ -666,6 +737,7 @@ export class AudioController {
       updatedAt: new Date().toISOString(),
     };
     this.state.track = fallbackTrack;
+    this.state.trackProgress = null;
     this.state.queue = [];
     this.state.history = [];
 
@@ -705,6 +777,7 @@ export class AudioController {
     this.state.streamUrl = streamUrl;
     this.state.quality = effectiveQuality;
     this.state.lastError = null;
+    this.state.trackProgress = null;
     this.state.activeAlsaDevice = this.resolveAlsaDevice(settings);
     this.state.spotify = {
       ...this.state.spotify,
@@ -748,6 +821,9 @@ export class AudioController {
             title: nextTrack.title,
             artist: nextTrack.artist,
             album: nextTrack.album,
+            positionMs: 0,
+            durationMs: nextTrack.durationMs,
+            syncedAt: Date.now(),
             queue: upcoming,
             queueSourceNote: 'Preview Spotify queue',
           });
@@ -771,6 +847,7 @@ export class AudioController {
       this.state.status = 'stopped';
       this.state.streamUrl = null;
       this.state.track = null;
+      this.state.trackProgress = null;
       this.state.queue = [];
       this.state.history = [];
       this.state.queueSourceNote = null;
@@ -786,10 +863,12 @@ export class AudioController {
 
     if (action === 'pause') {
       if (this.state.source === 'radio') {
+        this.freezeCurrentProgress();
         this.stopMpvProcess();
         this.state.status = 'paused';
         this.emitState();
       } else if (this.state.source === 'spotify') {
+        this.freezeCurrentProgress();
         this.state.status = 'paused';
         this.state.spotify = { ...this.state.spotify, event: 'paused' };
         this.emitState();
@@ -805,6 +884,12 @@ export class AudioController {
         return this.playStation(stations[0].id, this.state.quality);
       }
       if (this.state.source === 'spotify') {
+        if (this.state.trackProgress) {
+          this.state.trackProgress = {
+            ...this.state.trackProgress,
+            syncedAt: Date.now(),
+          };
+        }
         this.state.status = 'playing';
         this.state.spotify = { ...this.state.spotify, event: 'playing' };
         this.emitState();
@@ -852,6 +937,32 @@ export class AudioController {
     return this.getState();
   }
 
+  public shufflePreviewQueue(): PlaybackState {
+    if (this.state.source === 'spotify' && this.state.driverMode === 'browser') {
+      const nextQueue = this.state.queue.slice();
+      for (let i = nextQueue.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [nextQueue[i], nextQueue[j]] = [nextQueue[j], nextQueue[i]];
+      }
+      // Guarantee a visible order change when 2+ tracks exist in preview
+      if (
+        nextQueue.length >= 2 &&
+        nextQueue.every((item, idx) => item.id === this.state.queue[idx]?.id)
+      ) {
+        [nextQueue[0], nextQueue[1]] = [nextQueue[1], nextQueue[0]];
+      }
+      this.state.queue = nextQueue;
+      this.state.spotify = {
+        ...this.state.spotify,
+        shuffle: true,
+        lastEventAt: new Date().toISOString(),
+      };
+      this.state.queueSourceNote = 'Preview Spotify queue (reshuffled)';
+      this.emitState();
+    }
+    return this.getState();
+  }
+
   public setSpotifyQueue(
     queue: QueueTrack[],
     options?: {
@@ -861,6 +972,7 @@ export class AudioController {
       previousTracks?: QueueTrack[];
       contextUri?: string;
       isPlaying?: boolean;
+      progress?: TrackProgress | null;
     }
   ): PlaybackState {
     if (this.state.source === 'spotify') {
@@ -881,6 +993,9 @@ export class AudioController {
         };
       }
       if (typeof options?.isPlaying === 'boolean') {
+        if (!options.isPlaying && !options.progress) {
+          this.freezeCurrentProgress();
+        }
         this.state.status = options.isPlaying ? 'playing' : 'paused';
         this.state.spotify = {
           ...this.state.spotify,
@@ -899,15 +1014,20 @@ export class AudioController {
         }
         this.state.history = merged;
       }
+      let trackChanged = false;
       if (options?.currentTrack) {
         const cur = options.currentTrack;
         const prev = this.state.track;
-        if (
+        trackChanged = Boolean(
           prev &&
-          prev.title &&
-          prev.artist &&
-          (prev.title.toLowerCase() !== cur.title.toLowerCase() ||
-            prev.artist.toLowerCase() !== cur.artist.toLowerCase()) &&
+            prev.title &&
+            prev.artist &&
+            (prev.title.toLowerCase() !== cur.title.toLowerCase() ||
+              prev.artist.toLowerCase() !== cur.artist.toLowerCase())
+        );
+        if (
+          trackChanged &&
+          prev &&
           !prev.artist.startsWith('Spotify Soloist') &&
           !prev.artist.startsWith('Spotify ·')
         ) {
@@ -929,6 +1049,21 @@ export class AudioController {
           coverUrl: cur.coverUrl || this.state.spotify.coverUrl,
         };
       }
+      if (
+        options?.progress &&
+        Number.isFinite(options.progress.durationMs) &&
+        options.progress.durationMs > 0
+      ) {
+        const dur = Math.round(options.progress.durationMs);
+        const pos = Math.max(0, Math.min(dur, Math.round(options.progress.positionMs)));
+        this.state.trackProgress = {
+          positionMs: pos,
+          durationMs: dur,
+          syncedAt: options.progress.syncedAt || Date.now(),
+        };
+      } else if (trackChanged) {
+        this.state.trackProgress = null;
+      }
       this.emitState();
     }
     return this.getState();
@@ -944,6 +1079,9 @@ export class AudioController {
     shuffle?: boolean;
     contextUri?: string;
     contextName?: string;
+    positionMs?: number;
+    durationMs?: number;
+    syncedAt?: number;
     queue?: QueueTrack[];
     queueSourceNote?: string | null;
     resetQueue?: boolean;
@@ -961,6 +1099,29 @@ export class AudioController {
       this.state.muted = this.state.volume === 0;
       this.applyHardwareVolume(this.state.volume, this.state.muted);
       this.emitState();
+      return this.getState();
+    }
+
+    if (ev === 'position_sync') {
+      if (this.state.source === 'spotify') {
+        const dur =
+          typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs > 0
+            ? Math.round(payload.durationMs)
+            : this.state.trackProgress?.durationMs;
+        if (
+          dur &&
+          dur > 0 &&
+          typeof payload.positionMs === 'number' &&
+          Number.isFinite(payload.positionMs)
+        ) {
+          this.state.trackProgress = {
+            positionMs: Math.max(0, Math.min(dur, Math.round(payload.positionMs))),
+            durationMs: dur,
+            syncedAt: payload.syncedAt || Date.now(),
+          };
+          this.emitState();
+        }
+      }
       return this.getState();
     }
 
@@ -1006,13 +1167,17 @@ export class AudioController {
 
       // Record previous Spotify song in history when the track changes within the same session
       const prevTrack = this.state.track;
+      const trackChanged = Boolean(
+        prevTrack &&
+          prevTrack.title &&
+          prevTrack.artist &&
+          (prevTrack.title.toLowerCase() !== title.toLowerCase() ||
+            prevTrack.artist.toLowerCase() !== artist.toLowerCase())
+      );
       if (
         !shouldResetQueue &&
+        trackChanged &&
         prevTrack &&
-        prevTrack.title &&
-        prevTrack.artist &&
-        (prevTrack.title.toLowerCase() !== title.toLowerCase() ||
-          prevTrack.artist.toLowerCase() !== artist.toLowerCase()) &&
         !prevTrack.artist.startsWith('Spotify Soloist') &&
         !prevTrack.artist.startsWith('Spotify ·')
       ) {
@@ -1045,6 +1210,29 @@ export class AudioController {
         bitrateLabel: 'Spotify Connect · 320 kbps',
         updatedAt: new Date().toISOString(),
       };
+
+      const incomingDur =
+        typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs > 0
+          ? Math.round(payload.durationMs)
+          : !shouldResetQueue && !trackChanged
+            ? this.state.trackProgress?.durationMs
+            : undefined;
+      if (incomingDur && incomingDur > 0) {
+        const incomingPos =
+          typeof payload.positionMs === 'number' && Number.isFinite(payload.positionMs)
+            ? Math.round(payload.positionMs)
+            : !shouldResetQueue && !trackChanged && this.state.trackProgress
+              ? this.state.trackProgress.positionMs
+              : 0;
+        this.state.trackProgress = {
+          positionMs: Math.max(0, Math.min(incomingDur, incomingPos)),
+          durationMs: incomingDur,
+          syncedAt: payload.syncedAt || Date.now(),
+        };
+      } else if (shouldResetQueue || trackChanged) {
+        this.state.trackProgress = null;
+      }
+
       if (Array.isArray(payload.queue)) {
         this.state.queue = payload.queue;
       }
@@ -1059,6 +1247,24 @@ export class AudioController {
 
     if (ev === 'paused') {
       if (this.state.source === 'spotify') {
+        const dur =
+          typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs > 0
+            ? Math.round(payload.durationMs)
+            : this.state.trackProgress?.durationMs;
+        if (
+          dur &&
+          dur > 0 &&
+          typeof payload.positionMs === 'number' &&
+          Number.isFinite(payload.positionMs)
+        ) {
+          this.state.trackProgress = {
+            positionMs: Math.max(0, Math.min(dur, Math.round(payload.positionMs))),
+            durationMs: dur,
+            syncedAt: payload.syncedAt || Date.now(),
+          };
+        } else {
+          this.freezeCurrentProgress();
+        }
         this.state.status = 'paused';
         this.state.spotify = {
           ...this.state.spotify,
@@ -1080,6 +1286,7 @@ export class AudioController {
         this.state.source = 'idle';
         this.state.status = 'stopped';
         this.state.track = null;
+        this.state.trackProgress = null;
         this.state.queue = [];
         this.state.history = [];
         this.state.queueSourceNote = null;

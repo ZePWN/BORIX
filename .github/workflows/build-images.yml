@@ -1,0 +1,237 @@
+name: Build & Publish BORIX Docker Images
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+    paths-ignore:
+      - "**/*.md"
+      - ".aistudio/**"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional custom release tag (leave blank for automatic vYYYY.MM.DD-sha)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Also publish .tar.gz archives + install.sh to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: borix-docker-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  PLATFORMS: linux/arm64,linux/arm/v7,linux/amd64
+
+jobs:
+  build-and-publish:
+    name: Build Multi-Arch Images & Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute image names and release tag
+        id: meta
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_RELEASE_TAG}" ]; then
+            RAW_TAG="${INPUT_RELEASE_TAG}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            RAW_TAG="${REF_NAME}"
+          else
+            RAW_TAG="v$(date -u +%Y.%m.%d)-${SHORT_SHA}"
+          fi
+
+          # Keep Docker/Git tag strictly safe (alphanumeric, dot, dash, underscore)
+          RELEASE_TAG="$(printf '%s' "${RAW_TAG}" | tr -cd 'A-Za-z0-9._-')"
+          if [ -z "${RELEASE_TAG}" ]; then
+            RELEASE_TAG="v$(date -u +%Y.%m.%d)-${SHORT_SHA}"
+          fi
+
+          {
+            echo "owner=${OWNER_LOWER}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "borix_image=${REGISTRY}/${OWNER_LOWER}/borix"
+            echo "soloist_image=${REGISTRY}/${OWNER_LOWER}/borix-soloist"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Building BORIX release: ${RELEASE_TAG}"
+          echo "GHCR images:"
+          echo "  - ${REGISTRY}/${OWNER_LOWER}/borix:${RELEASE_TAG}"
+          echo "  - ${REGISTRY}/${OWNER_LOWER}/borix-soloist:${RELEASE_TAG}"
+
+      - name: Set up QEMU (ARM64 & ARMv7 emulation)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64,arm
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push BORIX app image (multi-arch)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.borix_image }}:${{ steps.meta.outputs.release_tag }}
+            ${{ steps.meta.outputs.borix_image }}:sha-${{ steps.meta.outputs.short_sha }}
+            ${{ steps.meta.outputs.borix_image }}:latest
+          labels: |
+            org.opencontainers.image.title=BORIX
+            org.opencontainers.image.description=BORIX Raspberry Pi Network Radio & Spotify Connect Receiver
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.release_tag }}
+          cache-from: type=gha,scope=borix
+          cache-to: type=gha,mode=max,scope=borix
+
+      - name: Build and push BORIX Soloist image (multi-arch)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.soloist
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.soloist_image }}:${{ steps.meta.outputs.release_tag }}
+            ${{ steps.meta.outputs.soloist_image }}:sha-${{ steps.meta.outputs.short_sha }}
+            ${{ steps.meta.outputs.soloist_image }}:latest
+          labels: |
+            org.opencontainers.image.title=BORIX Soloist
+            org.opencontainers.image.description=Spotify Soloist headless runtime container for BORIX
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.release_tag }}
+          cache-from: type=gha,scope=borix-soloist
+          cache-to: type=gha,mode=max,scope=borix-soloist
+
+      - name: Export architecture .tar.gz archives for Raspberry Pi installer
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          BORIX_IMAGE: ${{ steps.meta.outputs.borix_image }}
+          SOLOIST_IMAGE: ${{ steps.meta.outputs.soloist_image }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          export_arch() {
+            local remote_img="$1"
+            local local_repo="$2"
+            local arch_name="$3"
+            local platform="$4"
+            local out_file="release-assets/${local_repo}-${arch_name}.tar.gz"
+            local local_tag="${local_repo}:${RELEASE_TAG}"
+
+            # Clean any prior platform copy so docker pull always fetches the requested arch
+            docker image rm -f "${local_tag}" "${remote_img}:${RELEASE_TAG}" >/dev/null 2>&1 || true
+
+            echo "==> Exporting ${out_file} (${platform})..."
+            docker pull --platform "${platform}" "${remote_img}:${RELEASE_TAG}"
+            docker tag "${remote_img}:${RELEASE_TAG}" "${local_tag}"
+
+            local actual_arch
+            actual_arch="$(docker image inspect --format '{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}' "${local_tag}")"
+            echo "    Verified image arch: ${actual_arch}"
+
+            docker save "${local_tag}" | gzip -6 > "${out_file}"
+            ls -lh "${out_file}"
+
+            docker image rm -f "${local_tag}" "${remote_img}:${RELEASE_TAG}" >/dev/null 2>&1 || true
+          }
+
+          for pair in "arm64:linux/arm64" "armv7:linux/arm/v7" "amd64:linux/amd64"; do
+            ARCH_NAME="${pair%%:*}"
+            PLATFORM="${pair#*:}"
+            export_arch "${BORIX_IMAGE}" "borix" "${ARCH_NAME}" "${PLATFORM}"
+            export_arch "${SOLOIST_IMAGE}" "borix-soloist" "${ARCH_NAME}" "${PLATFORM}"
+          done
+
+          cp install.sh release-assets/install.sh
+          chmod +x release-assets/install.sh
+
+          (
+            cd release-assets
+            sha256sum *.tar.gz install.sh > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release with prebuilt image archives & install.sh
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          BORIX_IMAGE: ${{ steps.meta.outputs.borix_image }}
+          SOLOIST_IMAGE: ${{ steps.meta.outputs.soloist_image }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          NOTES_FILE="$(mktemp)"
+          cat > "${NOTES_FILE}" <<EOF
+          Automated multi-architecture Docker build for **BORIX** (\`${RELEASE_TAG}\`).
+
+          ### Update an existing Raspberry Pi install
+          \`\`\`bash
+          ~/borix/update.sh
+          \`\`\`
+
+          ### Fresh Raspberry Pi install
+          \`\`\`bash
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | bash
+          \`\`\`
+
+          ### Multi-arch Container Images (GHCR)
+          - \`${BORIX_IMAGE}:${RELEASE_TAG}\` (\`linux/arm64\`, \`linux/arm/v7\`, \`linux/amd64\`)
+          - \`${SOLOIST_IMAGE}:${RELEASE_TAG}\` (\`linux/arm64\`, \`linux/arm/v7\`, \`linux/amd64\`)
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; uploading refreshed assets..."
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+            gh release edit "${RELEASE_TAG}" --latest --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --target "${COMMIT_SHA}" \
+              --title "BORIX ${RELEASE_TAG}" \
+              --latest \
+              --notes "$(cat "${NOTES_FILE}")" \
+              --generate-notes
+          fi
+
+          rm -f "${NOTES_FILE}"

@@ -4,13 +4,16 @@ import type {
   AdminAuthStatus,
   AudioSettings,
   PlaybackState,
+  ScheduleRule,
+  ScheduleStatus,
   SoloistStatus,
   SpotifyOAuthStatus,
   SpotifyPlaylistPreset,
+  SpotifyReshuffleQuota,
   Station,
   StreamQuality,
 } from './shared/types';
-import { borixApi, subscribeBorixEvents } from './lib/api';
+import { borixApi, subscribeBorixEvents, type BorixApiError } from './lib/api';
 import { TunerView } from './components/TunerView';
 import { SpotifyView } from './components/SpotifyView';
 import { BackOfficeView } from './components/BackOfficeView';
@@ -28,6 +31,33 @@ const INITIAL_SETTINGS: AudioSettings = {
   maxVolume: 95,
   preferredQuality: 'aac',
   autoTakeoverSpotify: true,
+  spotifyCrossfadeSeconds: 0,
+  spotifyReshuffleLimit: 5,
+  spotifyReshuffleWindowMinutes: 30,
+};
+
+const INITIAL_RESHUFFLE_QUOTA: SpotifyReshuffleQuota = {
+  limit: 5,
+  windowMinutes: 30,
+  used: 0,
+  remaining: 5,
+  windowStartedAt: null,
+  resetsAt: null,
+  serverNow: Date.now(),
+};
+
+const INITIAL_SCHEDULE_STATUS: ScheduleStatus = {
+  powerOffLocked: false,
+  lockedRuleName: null,
+  fadeOutActive: false,
+  fadeOutSecondsLeft: 0,
+  activeTimezone: 'UTC',
+  serverTimezone: 'UTC',
+  defaultOnSource: { type: 'none' },
+  nextEvent: null,
+  nextTurnOn: null,
+  lastError: null,
+  lastExecutedLabel: null,
 };
 
 const INITIAL_STATE: PlaybackState = {
@@ -41,6 +71,7 @@ const INITIAL_STATE: PlaybackState = {
   driverMode: 'browser',
   activeAlsaDevice: 'default',
   track: null,
+  trackProgress: null,
   spotify: {
     connected: false,
     deviceName: 'BORIX',
@@ -76,7 +107,9 @@ const INITIAL_AUTH: AdminAuthStatus = {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('tuner');
-  const [backOfficeTab, setBackOfficeTab] = useState<'stations' | 'spotify' | 'hardware' | 'security'>('stations');
+  const [backOfficeTab, setBackOfficeTab] = useState<
+    'stations' | 'spotify' | 'schedules' | 'hardware' | 'security'
+  >('stations');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       const saved = window.localStorage.getItem('borix_theme');
@@ -102,6 +135,10 @@ export default function App() {
     configured: false,
     connected: false,
   });
+  const [reshuffleQuota, setReshuffleQuota] =
+    useState<SpotifyReshuffleQuota>(INITIAL_RESHUFFLE_QUOTA);
+  const [schedules, setSchedules] = useState<ScheduleRule[]>([]);
+  const [scheduleStatus, setScheduleStatus] = useState<ScheduleStatus>(INITIAL_SCHEDULE_STATUS);
   // Strictly held in memory (never stored in localStorage/sessionStorage)
   const [sessionToken, setSessionToken] = useState<string | null>(null);
 
@@ -183,6 +220,9 @@ export default function App() {
         setAuth(data.auth);
         if (data.soloist) setSoloist(data.soloist);
         if (data.spotifyOAuth) setSpotifyOAuth(data.spotifyOAuth);
+        if (data.reshuffleQuota) setReshuffleQuota(data.reshuffleQuota);
+        if (Array.isArray(data.schedules)) setSchedules(data.schedules);
+        if (data.scheduleStatus) setScheduleStatus(data.scheduleStatus);
 
         // Always subscribe to live SSE (backend automatically sanitizes events for signed-out viewers)
         unsubscribeEvents = subscribeBorixEvents(sessionToken, {
@@ -203,6 +243,15 @@ export default function App() {
           },
           onSpotifyOAuth: (nextOAuth) => {
             if (mounted) setSpotifyOAuth(nextOAuth);
+          },
+          onReshuffleQuota: (nextQuota) => {
+            if (mounted) setReshuffleQuota(nextQuota);
+          },
+          onSchedules: (nextSchedules) => {
+            if (mounted) setSchedules(nextSchedules);
+          },
+          onScheduleStatus: (nextStatus) => {
+            if (mounted) setScheduleStatus(nextStatus);
           },
           onDeviceRevoked: (payload) => {
             if (!mounted) return;
@@ -452,6 +501,62 @@ export default function App() {
     }
   };
 
+  const handleReshuffleSpotifyQueue = async () => {
+    try {
+      const res = await borixApi.reshuffleSpotifyQueue(sessionToken);
+      setPlaybackState(res.state);
+      setReshuffleQuota(res.reshuffleQuota);
+      if (res.unlimited) {
+        notify('Queue reshuffled (Admin unlimited).');
+      } else if (res.reshuffleQuota.remaining === 0) {
+        notify(
+          `Queue reshuffled. No listener reshuffles left until auto-renewal.`
+        );
+      } else {
+        notify(
+          `Queue reshuffled. ${res.reshuffleQuota.remaining} of ${res.reshuffleQuota.limit} left in this window.`
+        );
+      }
+    } catch (err) {
+      const apiErr = err as BorixApiError;
+      if (apiErr.reshuffleQuota) {
+        setReshuffleQuota(apiErr.reshuffleQuota);
+      }
+      if (apiErr.scheduleStatus) {
+        setScheduleStatus(apiErr.scheduleStatus);
+      }
+      notify(apiErr instanceof Error ? apiErr.message : 'Could not reshuffle Spotify queue.');
+    }
+  };
+
+  const handleAdminTurnOnOverride = async (playDefaultSource = false) => {
+    if (!sessionToken) return;
+    try {
+      const res = await borixApi.setSchedulePower('turn_on', sessionToken, { playDefaultSource });
+      setScheduleStatus(res.status);
+      setPlaybackState(res.state);
+      notify(
+        playDefaultSource
+          ? 'BORIX turned on and started the default source.'
+          : 'BORIX unlocked — listeners can now make changes.'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not turn BORIX on.');
+    }
+  };
+
+  const handleAdminFadeOff = async () => {
+    if (!sessionToken) return;
+    try {
+      const res = await borixApi.setSchedulePower('turn_off', sessionToken);
+      setScheduleStatus(res.status);
+      setPlaybackState(res.state);
+      notify('Starting 10-second fade-out shutoff.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not start fade-out shutoff.');
+    }
+  };
+
   const handleRefreshSpotifyQueue = useCallback(async () => {
     try {
       const res = await borixApi.getSpotifyQueue(sessionToken);
@@ -685,6 +790,9 @@ export default function App() {
                 onSelectStation={handleSelectStation}
                 onPlaySpotifyPlaylist={handlePlayFavoriteSpotifyPlaylist}
                 onToggleShuffle={(enabled) => void handleToggleShuffle(enabled)}
+                onReshuffleSpotifyQueue={handleReshuffleSpotifyQueue}
+                reshuffleQuota={reshuffleQuota}
+                isAdmin={auth.authenticated && auth.role === 'admin'}
                 onRefreshSpotifyQueue={handleRefreshSpotifyQueue}
                 onControl={handleControl}
                 onVolumeChange={handleVolumeChange}
@@ -703,6 +811,8 @@ export default function App() {
                 lockScreenEnabled={lockScreenEnabled}
                 lockScreenSupported={lockScreenSupported}
                 onToggleLockScreen={() => void handleToggleLockScreen()}
+                scheduleStatus={scheduleStatus}
+                onAdminTurnOnOverride={() => void handleAdminTurnOnOverride(false)}
               />
             )}
 
@@ -716,6 +826,8 @@ export default function App() {
                 sessionToken={sessionToken}
                 isAdmin={auth.authenticated && auth.role === 'admin'}
                 canAccessBackOffice={canAccessBackOffice}
+                scheduleStatus={scheduleStatus}
+                onAdminTurnOnOverride={() => void handleAdminTurnOnOverride(false)}
                 onOpenBackOfficeSpotify={() => {
                   setBackOfficeTab('spotify');
                   setActiveTab('backoffice');
@@ -753,6 +865,12 @@ export default function App() {
                 onSpotifyPlaylistsUpdated={setSpotifyPlaylists}
                 onSpotifyOAuthChanged={setSpotifyOAuth}
                 onSettingsUpdated={setSettings}
+                schedules={schedules}
+                scheduleStatus={scheduleStatus}
+                onSchedulesUpdated={setSchedules}
+                onScheduleStatusUpdated={setScheduleStatus}
+                onAdminTurnOnOverride={(playDefault) => void handleAdminTurnOnOverride(playDefault)}
+                onAdminFadeOff={() => void handleAdminFadeOff()}
                 onTestPlayStation={(stationId) => {
                   setActiveTab('tuner');
                   void handleSelectStation(stationId);

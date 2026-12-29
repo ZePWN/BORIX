@@ -25,6 +25,8 @@ import type {
   AudioDriverMode,
   AudioSettings,
   OutputMode,
+  ScheduleRule,
+  ScheduleStatus,
   SpotifyOAuthStatus,
   SpotifyPlaylistPreset,
   Station,
@@ -33,6 +35,7 @@ import type {
 } from '../shared/types';
 import { borixApi } from '../lib/api';
 import { SecurityDevicesPanel } from './SecurityDevicesPanel';
+import { SchedulesTab } from './SchedulesTab';
 
 interface BackOfficeViewProps {
   auth: AdminAuthStatus;
@@ -41,7 +44,7 @@ interface BackOfficeViewProps {
   spotifyPlaylists: SpotifyPlaylistPreset[];
   spotifyOAuth: SpotifyOAuthStatus;
   settings: AudioSettings;
-  initialTab?: 'stations' | 'spotify' | 'hardware' | 'security';
+  initialTab?: 'stations' | 'spotify' | 'schedules' | 'hardware' | 'security';
   onAuthenticated: (token: string, nextAuth: AdminAuthStatus) => void;
   onAuthPolicyChanged: (patch: Partial<AdminAuthStatus>) => void;
   onLoggedOut: (nextAuth: AdminAuthStatus) => void;
@@ -49,6 +52,12 @@ interface BackOfficeViewProps {
   onSpotifyPlaylistsUpdated: (playlists: SpotifyPlaylistPreset[]) => void;
   onSpotifyOAuthChanged: (next: SpotifyOAuthStatus) => void;
   onSettingsUpdated: (settings: AudioSettings) => void;
+  schedules: ScheduleRule[];
+  scheduleStatus: ScheduleStatus;
+  onSchedulesUpdated: (rules: ScheduleRule[]) => void;
+  onScheduleStatusUpdated: (status: ScheduleStatus) => void;
+  onAdminTurnOnOverride: (playDefaultSource: boolean) => void;
+  onAdminFadeOff: () => void;
   onTestPlayStation: (stationId: string) => void;
   onNotify: (message: string) => void;
 }
@@ -94,12 +103,18 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   onSpotifyPlaylistsUpdated,
   onSpotifyOAuthChanged,
   onSettingsUpdated,
+  schedules,
+  scheduleStatus,
+  onSchedulesUpdated,
+  onScheduleStatusUpdated,
+  onAdminTurnOnOverride,
+  onAdminFadeOff,
   onTestPlayStation,
   onNotify,
 }) => {
-  const [activeTab, setActiveTab] = useState<'stations' | 'spotify' | 'hardware' | 'security'>(
-    initialTab || 'stations'
-  );
+  const [activeTab, setActiveTab] = useState<
+    'stations' | 'spotify' | 'schedules' | 'hardware' | 'security'
+  >(initialTab || 'stations');
 
   useEffect(() => {
     if (initialTab) {
@@ -489,9 +504,15 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     setSettingsError(null);
     setSettingsBusy(true);
     try {
+      const crossfadeChanged =
+        (draftSettings.spotifyCrossfadeSeconds ?? 0) !== (settings.spotifyCrossfadeSeconds ?? 0);
       const res = await borixApi.updateSettings(draftSettings, adminToken);
       onSettingsUpdated(res.settings);
-      onNotify('Audio hardware and receiver settings saved.');
+      onNotify(
+        crossfadeChanged
+          ? 'Settings saved. Restart borix-soloist on the Pi to apply the new Spotify crossfade.'
+          : 'Audio hardware and receiver settings saved.'
+      );
     } catch (err) {
       setSettingsError(err instanceof Error ? err.message : 'Could not update settings.');
     } finally {
@@ -758,6 +779,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               }`}
             >
               Spotify
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('schedules')}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                activeTab === 'schedules'
+                  ? 'bg-white dark:bg-[#2A251F] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
+                  : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+              }`}
+            >
+              Schedules
             </button>
             <button
               type="button"
@@ -1350,6 +1382,22 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         </div>
       )}
 
+      {activeTab === 'schedules' && (
+        <SchedulesTab
+          adminToken={adminToken}
+          stations={stations}
+          spotifyPlaylists={spotifyPlaylists}
+          settings={settings}
+          schedules={schedules}
+          scheduleStatus={scheduleStatus}
+          onSchedulesUpdated={onSchedulesUpdated}
+          onScheduleStatusUpdated={onScheduleStatusUpdated}
+          onAdminTurnOnOverride={onAdminTurnOnOverride}
+          onAdminFadeOff={onAdminFadeOff}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* TAB 2: Raspberry Pi Audio Hardware & Receiver Config */}
       {activeTab === 'hardware' && (
         <form onSubmit={handleSaveSettings} className="space-y-6">
@@ -1578,6 +1626,144 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                 </p>
               </div>
             </label>
+
+            <div className="pt-3 border-t border-[#E6DFD3] dark:border-[#2B2621] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="borix-spotify-crossfade"
+                  className="text-sm font-medium text-[#1C1917] dark:text-[#F5F1EA]"
+                >
+                  Spotify Track Transitions (Crossfade)
+                </label>
+                <span className="font-mono text-xs font-semibold text-amber-700 dark:text-amber-400">
+                  {(draftSettings.spotifyCrossfadeSeconds ?? 0) === 0
+                    ? 'Pure Gapless (Off)'
+                    : `${draftSettings.spotifyCrossfadeSeconds}s Crossfade`}
+                </span>
+              </div>
+
+              <input
+                id="borix-spotify-crossfade"
+                type="range"
+                min={0}
+                max={12}
+                step={1}
+                value={draftSettings.spotifyCrossfadeSeconds ?? 0}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    spotifyCrossfadeSeconds: Number(e.target.value),
+                  })
+                }
+                className="w-full accent-amber-600 dark:accent-amber-400"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[0, 2, 4, 6, 8, 12].map((sec) => {
+                    const active = (draftSettings.spotifyCrossfadeSeconds ?? 0) === sec;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() =>
+                          setDraftSettings({
+                            ...draftSettings,
+                            spotifyCrossfadeSeconds: sec,
+                          })
+                        }
+                        className={`px-2.5 py-1 rounded-md text-xs font-mono border transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-amber-600 dark:bg-amber-500 text-white dark:text-[#141210] border-amber-600 dark:border-amber-500 font-semibold'
+                            : 'bg-[#F7F4EE] dark:bg-[#141210] text-[#5E564C] dark:text-[#B5ACA0] border-[#DFD8CA] dark:border-[#322C26] hover:border-amber-600/60 dark:hover:border-amber-400/60'
+                        }`}
+                      >
+                        {sec === 0 ? 'Off' : `${sec}s`}
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="text-[11px] font-mono text-[#7C7266] dark:text-[#9E9487]">
+                  0s – 12s
+                </span>
+              </div>
+
+              <p className="text-xs text-[#6B6257] dark:text-[#A1978A]">
+                Set to Off for pure gapless playback, or blend consecutive Spotify tracks by 1–12 seconds.
+                Takes effect after restarting the Soloist receiver (<code className="font-mono text-[11px]">docker compose restart borix-soloist</code>).
+              </p>
+            </div>
+
+            <div className="pt-3 border-t border-[#E6DFD3] dark:border-[#2B2621] space-y-3">
+              <div>
+                <h3 className="text-sm font-medium text-[#1C1917] dark:text-[#F5F1EA]">
+                  Spotify Queue Reshuffle Limit
+                </h3>
+                <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
+                  Shared allowance for listeners using the Reshuffle button in the Spotify Queue. Admins always have unlimited reshuffles.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="borix-reshuffle-limit"
+                    className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1"
+                  >
+                    Listener Queue Reshuffles (1–50)
+                  </label>
+                  <input
+                    id="borix-reshuffle-limit"
+                    type="number"
+                    min={1}
+                    max={50}
+                    step={1}
+                    value={draftSettings.spotifyReshuffleLimit ?? 5}
+                    onChange={(e) => {
+                      const raw = Math.round(Number(e.target.value));
+                      setDraftSettings({
+                        ...draftSettings,
+                        spotifyReshuffleLimit: Number.isFinite(raw)
+                          ? Math.max(1, Math.min(50, raw))
+                          : 5,
+                      });
+                    }}
+                    className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] font-mono tabular-nums text-sm text-[#1C1917] dark:text-[#F5F1EA]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="borix-reshuffle-window"
+                    className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1"
+                  >
+                    Renewal Window (minutes, 5–180)
+                  </label>
+                  <input
+                    id="borix-reshuffle-window"
+                    type="number"
+                    min={5}
+                    max={180}
+                    step={1}
+                    value={draftSettings.spotifyReshuffleWindowMinutes ?? 30}
+                    onChange={(e) => {
+                      const raw = Math.round(Number(e.target.value));
+                      setDraftSettings({
+                        ...draftSettings,
+                        spotifyReshuffleWindowMinutes: Number.isFinite(raw)
+                          ? Math.max(5, Math.min(180, raw))
+                          : 30,
+                      });
+                    }}
+                    className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] font-mono tabular-nums text-sm text-[#1C1917] dark:text-[#F5F1EA]"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[11px] font-mono tabular-nums text-[#7C7266] dark:text-[#9E9487]">
+                Full allowance resets {draftSettings.spotifyReshuffleWindowMinutes ?? 30} minutes after the first listener reshuffle in a window.
+              </p>
+            </div>
 
             {settingsError && (
               <p className="text-xs font-medium text-red-700 dark:text-red-400">{settingsError}</p>

@@ -296,6 +296,215 @@ env_quote() {
 }
 
 # ------------------------------------------------------------------------------
+# Host PipeWire / WirePlumber Gapless Tuning & RAM-Aware Soloist Cache Helpers
+# ------------------------------------------------------------------------------
+detect_ram_total_mb() {
+  local kb=""
+  if [ -r /proc/meminfo ]; then
+    kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+  fi
+  case "$kb" in
+    ''|*[!0-9]*) printf '0' ;;
+    *) printf '%s' $((kb / 1024)) ;;
+  esac
+}
+
+detect_ram_avail_mb() {
+  local kb=""
+  if [ -r /proc/meminfo ]; then
+    kb="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    if [ -z "$kb" ]; then
+      kb="$(awk '/^MemFree:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    fi
+  fi
+  case "$kb" in
+    ''|*[!0-9]*) printf '0' ;;
+    *) printf '%s' $((kb / 1024)) ;;
+  esac
+}
+
+# Compute recommended Spotify Soloist RAM cache cap in MB (0 = use SD card cache).
+# Args: <total_ram_mb> [available_ram_mb]
+recommend_soloist_ram_cache_mb() {
+  local total_mb="${1:-0}"
+  local avail_mb="${2:-0}"
+  local rec=0
+
+  if [ "$total_mb" -le 1024 ]; then
+    rec=0
+  elif [ "$total_mb" -le 2560 ]; then
+    rec=128
+  elif [ "$total_mb" -le 5120 ]; then
+    rec=256
+  else
+    rec=512
+  fi
+
+  # Ensure recommendation never exceeds half of currently available RAM
+  if [ "$rec" -gt 0 ] && [ "$avail_mb" -gt 0 ]; then
+    local half_avail=$((avail_mb / 2))
+    if [ "$half_avail" -lt 100 ]; then
+      rec=0
+    elif [ "$half_avail" -lt "$rec" ]; then
+      rec="$half_avail"
+    fi
+  fi
+
+  printf '%s' "$rec"
+}
+
+prompt_soloist_ram_cache_mb() {
+  local existing_val="${1:-}"
+  local total_mb avail_mb rec_mb default_val max_safe_mb reply=""
+
+  total_mb="$(detect_ram_total_mb)"
+  avail_mb="$(detect_ram_avail_mb)"
+  rec_mb="$(recommend_soloist_ram_cache_mb "$total_mb" "$avail_mb")"
+
+  case "$existing_val" in
+    ''|*[!0-9]*) default_val="$rec_mb" ;;
+    *) default_val="$existing_val" ;;
+  esac
+
+  if [ "$total_mb" -gt 0 ]; then
+    max_safe_mb=$(( (total_mb * 35) / 100 ))
+  else
+    max_safe_mb=512
+  fi
+
+  if [ "$total_mb" -gt 0 ]; then
+    if [ "$rec_mb" -ge 100 ]; then
+      info "Detected Raspberry Pi RAM: ${total_mb} MB total (${avail_mb} MB available) — recommended Soloist RAM cache: ${rec_mb} MB." >&2
+    else
+      info "Detected Raspberry Pi RAM: ${total_mb} MB total (${avail_mb} MB available) — recommended Soloist cache: 0 MB (SD card, safest for <=1 GB Pis)." >&2
+    fi
+  fi
+
+  if [ "$HAS_TTY" != "true" ]; then
+    printf '%s' "$default_val"
+    return 0
+  fi
+
+  while true; do
+    reply="$(prompt_text "SOLOIST_RAM_CACHE_MB (0 = SD card, or >= 100 for RAM tmpfs)" "$default_val" "RAM cache eliminates SD card pauses between Spotify tracks. Enter 0 for SD card, or 100-${max_safe_mb} MB for RAM.")"
+    reply="${reply:-$default_val}"
+
+    case "$reply" in
+      *[!0-9]*)
+        warn "Please enter a whole number in MB (0 for SD card, or at least 100)." >&2
+        continue
+        ;;
+    esac
+
+    if [ "$reply" -eq 0 ]; then
+      printf '0'
+      return 0
+    fi
+
+    if [ "$reply" -lt 100 ]; then
+      warn "Spotify Soloist requires --cache-size to be 0 (SD card) or at least 100 MB." >&2
+      continue
+    fi
+
+    if [ "$max_safe_mb" -ge 100 ] && [ "$reply" -gt "$max_safe_mb" ]; then
+      warn "${reply} MB exceeds 35% of detected RAM (${total_mb} MB total; safe ceiling ${max_safe_mb} MB)." >&2
+      if ! prompt_yes_no "Use ${reply} MB RAM cache anyway?" "n"; then
+        default_val="$max_safe_mb"
+        continue
+      fi
+    fi
+
+    printf '%s' "$reply"
+    return 0
+  done
+}
+
+configure_host_pipewire_gapless() {
+  local pw_conf_dir="${TARGET_HOME}/.config/pipewire/pipewire.conf.d"
+  local wp_ver="" wp_major=0 wp_minor=0
+
+  info "Applying PipeWire & WirePlumber gapless audio tuning (44.1 kHz clock + disable idle sink suspend)..."
+
+  run_as_user mkdir -p "$pw_conf_dir"
+  cat >"${pw_conf_dir}/51-borix-audio.conf" <<'EOF'
+# BORIX — Align PipeWire default clock to Spotify's native 44.1 kHz sample rate
+# Prevents sample-rate re-lock pauses between tracks while allowing 48 kHz streams
+context.properties = {
+    default.clock.rate          = 44100
+    default.clock.allowed-rates = [ 44100 48000 ]
+}
+EOF
+
+  if command -v wireplumber >/dev/null 2>&1; then
+    wp_ver="$(wireplumber --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
+  fi
+  if [ -n "$wp_ver" ]; then
+    wp_major="${wp_ver%%.*}"
+    wp_minor="${wp_ver#*.}"
+  else
+    # Default to WirePlumber 0.5 conf.d format when version cannot be probed
+    wp_major=0
+    wp_minor=5
+  fi
+
+  if [ "$wp_major" -gt 0 ] || [ "$wp_minor" -ge 5 ]; then
+    local wp_conf_dir="${TARGET_HOME}/.config/wireplumber/wireplumber.conf.d"
+    run_as_user mkdir -p "$wp_conf_dir"
+    cat >"${wp_conf_dir}/51-borix-no-suspend.conf" <<'EOF'
+# BORIX — Prevent WirePlumber from suspending ALSA sinks between tracks
+monitor.alsa.rules = [
+  {
+    matches = [
+      {
+        node.name = "~alsa_output.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        session.suspend-timeout-seconds = 0
+      }
+    }
+  }
+]
+EOF
+    if [ "$(id -u)" -eq 0 ]; then
+      chown -R "${HOST_UID}:${HOST_GID}" "${TARGET_HOME}/.config/wireplumber" 2>/dev/null || true
+    fi
+  else
+    local wp_lua_dir="${TARGET_HOME}/.config/wireplumber/main.lua.d"
+    run_as_user mkdir -p "$wp_lua_dir"
+    cat >"${wp_lua_dir}/51-borix-no-suspend.lua" <<'EOF'
+-- BORIX — Prevent WirePlumber 0.4 from suspending ALSA sinks between tracks
+table.insert(alsa_monitor.rules, {
+  matches = {
+    {
+      { "node.name", "matches", "alsa_output.*" },
+    },
+  },
+  apply_properties = {
+    ["session.suspend-timeout-seconds"] = 0,
+  },
+})
+EOF
+    if [ "$(id -u)" -eq 0 ]; then
+      chown -R "${HOST_UID}:${HOST_GID}" "${TARGET_HOME}/.config/wireplumber" 2>/dev/null || true
+    fi
+  fi
+
+  if [ "$(id -u)" -eq 0 ]; then
+    chown -R "${HOST_UID}:${HOST_GID}" "${TARGET_HOME}/.config/pipewire" 2>/dev/null || true
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    run_as_user env XDG_RUNTIME_DIR="/run/user/${HOST_UID}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${HOST_UID}/bus" \
+      systemctl --user restart pipewire pipewire-pulse wireplumber >/dev/null 2>&1 || true
+  fi
+
+  success "Host PipeWire & WirePlumber tuned for gapless playback (WirePlumber ${wp_ver:-0.5+})."
+}
+
+# ------------------------------------------------------------------------------
 # Resumable Setup Checkpoint Helpers (~/.borix-install-state, mode 0600)
 # ------------------------------------------------------------------------------
 state_get() {
@@ -472,6 +681,8 @@ else
         warn "PipeWire user service could not be started in this shell; it will start automatically after reboot."
     fi
 
+    configure_host_pipewire_gapless
+
     state_set STEP_HOST_PACKAGES "done"
     success "Host packages and audio stack configured."
   fi
@@ -594,12 +805,13 @@ EXISTING_ADMIN_PIN="$(read_env_val "$ENV_FILE" BORIX_ADMIN_PIN)"
 EXISTING_ENC_KEY="$(read_env_val "$ENV_FILE" BORIX_AUTH_ENCRYPTION_KEY)"
 EXISTING_BORIX_IMAGE="$(read_env_val "$ENV_FILE" BORIX_IMAGE)"
 EXISTING_SOLOIST_IMAGE="$(read_env_val "$ENV_FILE" BORIX_SOLOIST_IMAGE)"
+EXISTING_RAM_CACHE_MB="$(read_env_val "$ENV_FILE" SOLOIST_RAM_CACHE_MB)"
 
 PORT="${EXISTING_PORT:-3000}"
 DEVICE_NAME="${EXISTING_DEVICE_NAME:-BORIX}"
 
 if [ "$UPDATE_MODE" = "true" ]; then
-  section "1/3 Preserving existing BORIX configuration (${ENV_FILE})"
+  section "1/3 Preserving existing BORIX configuration & refreshing audio tuning (${ENV_FILE})"
   BORIX_DOMAIN="$EXISTING_DOMAIN"
   CLOUDFLARE_API_TOKEN="$EXISTING_CF_TOKEN"
   if [ -n "$BORIX_DOMAIN" ] && [ -n "$CLOUDFLARE_API_TOKEN" ]; then
@@ -617,7 +829,17 @@ if [ "$UPDATE_MODE" = "true" ]; then
   else
     BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
   fi
-  success "Loaded existing settings (version: ${EXISTING_VERSION:-unknown}, HTTPS: ${USE_HTTPS})."
+  case "$EXISTING_RAM_CACHE_MB" in
+    ''|*[!0-9]*)
+      SOLOIST_RAM_CACHE_MB="$(recommend_soloist_ram_cache_mb "$(detect_ram_total_mb)" "$(detect_ram_avail_mb)")"
+      info "Auto-sized Soloist RAM cache from Raspberry Pi memory: ${SOLOIST_RAM_CACHE_MB} MB."
+      ;;
+    *)
+      SOLOIST_RAM_CACHE_MB="$EXISTING_RAM_CACHE_MB"
+      ;;
+  esac
+  configure_host_pipewire_gapless
+  success "Loaded existing settings (version: ${EXISTING_VERSION:-unknown}, HTTPS: ${USE_HTTPS}, Soloist RAM cache: ${SOLOIST_RAM_CACHE_MB} MB)."
 elif [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_CONFIG)" = "done" ]; then
   section "4/6 Interactive BORIX configuration"
   BORIX_DOMAIN="$(state_get BORIX_DOMAIN)"
@@ -631,11 +853,17 @@ elif [ "$RESUME_ACTIVE" = "true" ] && [ "$(state_get STEP_CONFIG)" = "done" ]; t
   SPOTIFY_SOLOIST_API_KEY="$(state_get SPOTIFY_SOLOIST_API_KEY)"
   BORIX_AUDIO_DEVICE="$(state_get BORIX_AUDIO_DEVICE)"
   BORIX_AUDIO_DEVICE="${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}"
+  SOLOIST_RAM_CACHE_MB="$(state_get SOLOIST_RAM_CACHE_MB)"
+  case "$SOLOIST_RAM_CACHE_MB" in
+    ''|*[!0-9]*)
+      SOLOIST_RAM_CACHE_MB="$(recommend_soloist_ram_cache_mb "$(detect_ram_total_mb)" "$(detect_ram_avail_mb)")"
+      ;;
+  esac
   BORIX_INTERNAL_TOKEN="$(state_get BORIX_INTERNAL_TOKEN)"
   if [ -z "$BORIX_INTERNAL_TOKEN" ]; then
     BORIX_INTERNAL_TOKEN="$(openssl rand -hex 24)"
   fi
-  skip "Loaded saved configuration choices (APP_URL: ${APP_URL}, HTTPS: ${USE_HTTPS})."
+  skip "Loaded saved configuration choices (APP_URL: ${APP_URL}, HTTPS: ${USE_HTTPS}, Soloist RAM cache: ${SOLOIST_RAM_CACHE_MB} MB)."
 else
   section "4/6 Interactive BORIX configuration (press Enter to skip any optional item)"
 
@@ -648,6 +876,7 @@ else
   PRE_SOLOIST_KEY="$EXISTING_SOLOIST_KEY"
   PRE_AUDIO_DEVICE="$EXISTING_AUDIO_DEVICE"
   PRE_INTERNAL_TOKEN="$EXISTING_INTERNAL_TOKEN"
+  PRE_RAM_CACHE_MB="$EXISTING_RAM_CACHE_MB"
 
   if [ "$RESUME_ACTIVE" = "true" ]; then
     [ -n "$(state_get BORIX_DOMAIN)" ]            && PRE_DOMAIN="$(state_get BORIX_DOMAIN)"
@@ -658,6 +887,7 @@ else
     [ -n "$(state_get SPOTIFY_SOLOIST_API_KEY)" ] && PRE_SOLOIST_KEY="$(state_get SPOTIFY_SOLOIST_API_KEY)"
     [ -n "$(state_get BORIX_AUDIO_DEVICE)" ]      && PRE_AUDIO_DEVICE="$(state_get BORIX_AUDIO_DEVICE)"
     [ -n "$(state_get BORIX_INTERNAL_TOKEN)" ]    && PRE_INTERNAL_TOKEN="$(state_get BORIX_INTERNAL_TOKEN)"
+    [ -n "$(state_get SOLOIST_RAM_CACHE_MB)" ]    && PRE_RAM_CACHE_MB="$(state_get SOLOIST_RAM_CACHE_MB)"
   fi
 
   # Optional Cloudflare HTTPS
@@ -730,6 +960,11 @@ else
     BORIX_AUDIO_DEVICE="plughw:CARD=Headphones,DEV=0"
   fi
   state_set BORIX_AUDIO_DEVICE "$BORIX_AUDIO_DEVICE"
+
+  # RAM-aware Spotify Soloist Audio Cache Cap (with user override)
+  printf "\n"
+  SOLOIST_RAM_CACHE_MB="$(prompt_soloist_ram_cache_mb "$PRE_RAM_CACHE_MB")"
+  state_set SOLOIST_RAM_CACHE_MB "$SOLOIST_RAM_CACHE_MB"
 
   # Auto-generate internal bridge token on fresh install
   if [ -n "$PRE_INTERNAL_TOKEN" ] && [ "$PRE_INTERNAL_TOKEN" != "change-me-local-spotify-bridge-token" ]; then
@@ -1100,6 +1335,22 @@ else
   section "6/6 Generating configuration files and starting BORIX"
 fi
 
+# Determine Soloist cache path & optional RAM tmpfs mount based on SOLOIST_RAM_CACHE_MB
+case "${SOLOIST_RAM_CACHE_MB:-0}" in
+  ''|*[!0-9]*) SOLOIST_RAM_CACHE_MB=0 ;;
+esac
+
+if [ "$SOLOIST_RAM_CACHE_MB" -ge 100 ]; then
+  SOLOIST_CACHE_DIR_CFG="/tmp/soloist-cache"
+  SOLOIST_CACHE_SIZE_CFG="$SOLOIST_RAM_CACHE_MB"
+  SOLOIST_TMPFS_SIZE_MB=$((SOLOIST_RAM_CACHE_MB + 32))
+else
+  SOLOIST_RAM_CACHE_MB=0
+  SOLOIST_CACHE_DIR_CFG="/data/cache"
+  SOLOIST_CACHE_SIZE_CFG="0"
+  SOLOIST_TMPFS_SIZE_MB=0
+fi
+
 cat >"$ENV_FILE" <<EOF
 # BORIX Environment Configuration (generated by install.sh)
 BORIX_VERSION=$(env_quote "$BORIX_VERSION")
@@ -1126,6 +1377,9 @@ SPOTIFY_CLIENT_SECRET=$(env_quote "$SPOTIFY_CLIENT_SECRET")
 # Spotify Soloist (Headless Spotify Connect Receiver)
 SPOTIFY_SOLOIST_API_KEY=$(env_quote "$SPOTIFY_SOLOIST_API_KEY")
 SOLOIST_WS_URL="ws://127.0.0.1:8080"
+SOLOIST_RAM_CACHE_MB=${SOLOIST_RAM_CACHE_MB}
+SOLOIST_CACHE_DIR=$(env_quote "$SOLOIST_CACHE_DIR_CFG")
+SOLOIST_CACHE_SIZE_MB=${SOLOIST_CACHE_SIZE_CFG}
 
 # Optional Caddy Reverse Proxy + Cloudflare DNS-01 HTTPS (--profile https)
 BORIX_DOMAIN=$(env_quote "$BORIX_DOMAIN")
@@ -1189,14 +1443,26 @@ services:
       BORIX_AUDIO_DEVICE: ${BORIX_AUDIO_DEVICE:-plughw:CARD=Headphones,DEV=0}
       SPOTIFY_SOLOIST_API_KEY: ${SPOTIFY_SOLOIST_API_KEY:-}
       SOLOIST_WS_BIND: 127.0.0.1:8080
+      SOLOIST_CACHE_DIR: ${SOLOIST_CACHE_DIR:-/data/cache}
+      SOLOIST_CACHE_SIZE_MB: ${SOLOIST_CACHE_SIZE_MB:-0}
       HOME: /data
-      XDG_CACHE_HOME: /data/cache
+      XDG_CACHE_HOME: ${SOLOIST_CACHE_DIR:-/data/cache}
       XDG_RUNTIME_DIR: /run/user/${HOST_UID:-1000}
       PULSE_SERVER: unix:/run/user/${HOST_UID:-1000}/pulse/native
     volumes:
       - ./soloist/soloist:/usr/local/bin/soloist:ro
       - ${BORIX_HOST_DATA_DIR:-../.borix-data}/soloist:/data
       - /run/user/${HOST_UID:-1000}:/run/user/${HOST_UID:-1000}
+EOF
+
+if [ "$SOLOIST_TMPFS_SIZE_MB" -ge 100 ]; then
+  cat >>"$COMPOSE_FILE" <<EOF
+    tmpfs:
+      - /tmp/soloist-cache:rw,nosuid,nodev,size=${SOLOIST_TMPFS_SIZE_MB}m,uid=${HOST_UID},gid=${HOST_GID},mode=0755
+EOF
+fi
+
+cat >>"$COMPOSE_FILE" <<'EOF'
 
   borix-caddy:
     profiles:

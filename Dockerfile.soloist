@@ -4,10 +4,13 @@
 # Uses host PipeWire/PulseAudio socket (/run/user/${HOST_UID}/pulse/native) — no bloated local pulseaudio server needed.
 FROM debian:trixie-slim
 
+ARG TARGETARCH
+ARG TARGETVARIANT
+
 RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
-RUN --mount=type=cache,id=apt-cache-trixie,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-lists-trixie,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=apt-cache-trixie-${TARGETARCH}${TARGETVARIANT},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-trixie-${TARGETARCH}${TARGETVARIANT},target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       libatomic1 \

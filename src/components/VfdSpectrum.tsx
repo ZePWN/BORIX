@@ -15,6 +15,9 @@ const BAND_LABELS = ['63', '160', '400', '1K', '2.5K', '6.3K', '16K'];
 const NUM_BANDS = BAND_LABELS.length;
 const NUM_COLS = NUM_BANDS * 2; // Dual-column Alpine TDA-5641 VFD style (14 columns)
 const NUM_SEGMENTS = 16;
+// Pre-computed top-to-bottom segment indices (15 down to 0) for crisp CSS Grid rendering
+const SEGMENT_INDICES_TOP_DOWN = Array.from({ length: NUM_SEGMENTS }, (_, i) => NUM_SEGMENTS - 1 - i);
+const BAND_WEIGHTS = [0.88, 0.96, 1.0, 0.94, 0.86, 0.78, 0.66];
 
 function hashString(input: string): number {
   let hash = 2166136261;
@@ -25,27 +28,32 @@ function hashString(input: string): number {
   return Math.abs(hash) % 1000;
 }
 
-function segmentColor(segIndex: number): { fill: string; glow: string } {
+function segmentColors(segIndex: number): { fill: string; off: string; glow: string } {
   // Bottom 7 segments: classic Alpine warm cream-amber
   if (segIndex <= 6) {
     return {
       fill: segIndex < 3 ? '#E9BF5C' : '#F4D57D',
-      glow: 'rgba(244, 207, 109, 0.35)',
+      off: 'rgba(255, 255, 255, 0.06)',
+      glow: '0 0 6px rgba(244, 207, 109, 0.45)',
     };
   }
   // Middle 2 segments (0 dB crossover): crimson-coral
   if (segIndex <= 8) {
     return {
       fill: '#EF4444',
-      glow: 'rgba(239, 68, 68, 0.45)',
+      off: 'rgba(239, 68, 68, 0.11)',
+      glow: '0 0 7px rgba(239, 68, 68, 0.55)',
     };
   }
   // Upper 7 segments: iconic Alpine ice-cyan / sky-blue
   return {
     fill: segIndex >= 13 ? '#67E8F9' : '#38BDF8',
-    glow: 'rgba(56, 189, 248, 0.42)',
+    off: 'rgba(255, 255, 255, 0.06)',
+    glow: '0 0 7px rgba(56, 189, 248, 0.5)',
   };
 }
+
+const SEGMENT_PALETTE = Array.from({ length: NUM_SEGMENTS }, (_, seg) => segmentColors(seg));
 
 export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   status,
@@ -55,8 +63,14 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   trackSeed,
 }) => {
   const [mode, setMode] = useState<VfdMode>('spectrum');
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Pre-cached DOM element refs for all 14x16 phosphor segments (zero React re-renders per frame,
+  // zero canvas/ResizeObserver issues on iPadOS Safari and standalone PWAs).
+  const segElementsRef = useRef<Array<HTMLSpanElement | null>>(
+    Array(NUM_COLS * NUM_SEGMENTS).fill(null)
+  );
+  // Track last painted state per segment: 0 = unlit, 1 = lit, 2 = peak cap
+  const segPaintStateRef = useRef<Uint8Array>(new Uint8Array(NUM_COLS * NUM_SEGMENTS));
 
   const levelsRef = useRef<number[]>(Array(NUM_COLS).fill(0.08));
   const peaksRef = useRef<number[]>(Array(NUM_COLS).fill(0.08));
@@ -66,41 +80,44 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   const isBuffering = status === 'buffering';
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const container = containerRef.current;
-    if (!canvas || !container) return;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     const seedOffset = hashString(trackSeed || 'BORIX') * 0.017;
 
-    let width = 0;
-    let height = 0;
     let rafId = 0;
     let lastTime = performance.now();
 
-    const resize = () => {
-      const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      width = Math.max(220, Math.floor(rect.width));
-      height = Math.max(112, Math.floor(rect.height));
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
-      canvas.style.width = `${width}px`;
-      canvas.style.height = `${height}px`;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const paintColumn = (col: number, litCount: number, peakIndex: number, showPeak: boolean) => {
+      const elements = segElementsRef.current;
+      const paintState = segPaintStateRef.current;
+      const baseOffset = col * NUM_SEGMENTS;
+
+      for (let seg = 0; seg < NUM_SEGMENTS; seg++) {
+        const idx = baseOffset + seg;
+        const el = elements[idx];
+        if (!el) continue;
+
+        const isPeakCap = showPeak && seg === peakIndex;
+        const isLit = seg < litCount;
+        const nextState = isPeakCap ? 2 : isLit ? 1 : 0;
+
+        if (paintState[idx] !== nextState) {
+          paintState[idx] = nextState;
+          const palette = SEGMENT_PALETTE[seg];
+          if (nextState === 2) {
+            el.style.backgroundColor = palette.fill;
+            el.style.boxShadow = palette.glow;
+          } else if (nextState === 1) {
+            el.style.backgroundColor = palette.fill;
+            el.style.boxShadow = 'none';
+          } else {
+            el.style.backgroundColor = palette.off;
+            el.style.boxShadow = 'none';
+          }
+        }
+      }
     };
 
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(container);
-
-    // Band weighting curve so bass/mids feel warm and highs shimmer naturally
-    const bandWeights = [0.88, 0.96, 1.0, 0.94, 0.86, 0.78, 0.66];
-
-    const drawFrame = (now: number) => {
+    const stepAndPaint = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.008, (now - lastTime) / 1000));
       lastTime = now;
 
@@ -120,11 +137,10 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
 
         if (isPlaying) {
           if (reducedMotion) {
-            target = (0.34 + 0.22 * Math.sin(band * 0.9 + seedOffset)) * volFactor * modeScale;
+            target = (0.38 + 0.24 * Math.sin(band * 0.9 + seedOffset)) * volFactor * modeScale;
           } else {
             const speed = mode === 'calm' ? 0.55 : 1.0;
             const phase = band * 1.13 + (isRight ? 0.34 : 0) + seedOffset;
-            // Rhythmic bass thump + harmonic vocal/mid wave + crisp treble sparkle
             const beatPulse =
               band <= 1
                 ? Math.pow(0.5 + 0.5 * Math.sin(t * 4.4 * speed + seedOffset), 2.4) * 0.34
@@ -132,7 +148,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
             const waveA = 0.5 + 0.5 * Math.sin(t * (2.6 + band * 0.65) * speed + phase);
             const waveB = 0.5 + 0.5 * Math.sin(t * (5.1 + band * 1.18) * speed - phase * 1.7);
             const waveC = 0.5 + 0.5 * Math.cos(t * (8.2 + band * 0.9) * speed + col * 0.8);
-            const raw = (waveA * 0.42 + waveB * 0.36 + waveC * 0.22 + beatPulse) * bandWeights[band];
+            const raw = (waveA * 0.42 + waveB * 0.36 + waveC * 0.22 + beatPulse) * BAND_WEIGHTS[band];
             target = Math.max(0.14, Math.min(0.98, raw * volFactor * modeScale));
           }
         } else if (isBuffering) {
@@ -141,103 +157,68 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
         } else if (status === 'paused') {
           target = 0.12;
         } else {
-          target = 0.05;
+          target = 0.06;
         }
 
-        // Fast attack, smooth analog VFD decay
-        const smoothing = target > levels[col] ? (mode === 'calm' ? 7 : 15) : mode === 'calm' ? 3.5 : 6.5;
-        levels[col] += (target - levels[col]) * Math.min(1, dt * smoothing);
-
-        // Peak-hold physics
-        if (levels[col] >= peaks[col]) {
-          peaks[col] = levels[col];
-          holdTimers[col] = mode === 'peak' ? 0.72 : 0.32;
+        if (reducedMotion) {
+          levels[col] = target;
+          peaks[col] = target;
         } else {
-          if (holdTimers[col] > 0) {
+          const smoothing = target > levels[col] ? (mode === 'calm' ? 7 : 15) : mode === 'calm' ? 3.5 : 6.5;
+          levels[col] += (target - levels[col]) * Math.min(1, dt * smoothing);
+
+          if (levels[col] >= peaks[col]) {
+            peaks[col] = levels[col];
+            holdTimers[col] = mode === 'peak' ? 0.72 : 0.32;
+          } else if (holdTimers[col] > 0) {
             holdTimers[col] -= dt;
           } else {
             const fallRate = mode === 'peak' ? 0.28 : 0.65;
             peaks[col] = Math.max(levels[col], peaks[col] - dt * fallRate);
           }
         }
-      }
 
-      // Render Alpine VFD Matrix
-      ctx.clearRect(0, 0, width, height);
+        const litCount = Math.round(levels[col] * NUM_SEGMENTS);
+        const peakIndex = Math.min(
+          NUM_SEGMENTS - 1,
+          Math.max(0, Math.round(peaks[col] * NUM_SEGMENTS) - 1)
+        );
+        const showPeak =
+          !reducedMotion && isPlaying && mode !== 'calm' && peakIndex >= litCount && peaks[col] > 0.14;
 
-      const padX = 6;
-      const padTop = 6;
-      const padBottom = 6;
-      const usableW = width - padX * 2;
-      const usableH = height - padTop - padBottom;
-
-      const bandGap = Math.max(6, Math.floor(usableW * 0.028));
-      const colPairGap = 2;
-      const totalBandGaps = bandGap * (NUM_BANDS - 1);
-      const bandWidth = (usableW - totalBandGaps) / NUM_BANDS;
-      const colWidth = Math.max(4, (bandWidth - colPairGap) / 2);
-
-      const segGap = 2.5;
-      const segHeight = Math.max(2.5, (usableH - segGap * (NUM_SEGMENTS - 1)) / NUM_SEGMENTS);
-
-      // Subtle crimson 0 dB center reference hairline across the entire VFD glass
-      const zeroDbSegY = padTop + (NUM_SEGMENTS - 1 - 7.5) * (segHeight + segGap);
-      ctx.save();
-      ctx.strokeStyle = 'rgba(239, 68, 68, 0.24)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(padX, Math.round(zeroDbSegY) + 0.5);
-      ctx.lineTo(width - padX, Math.round(zeroDbSegY) + 0.5);
-      ctx.stroke();
-      ctx.restore();
-
-      for (let band = 0; band < NUM_BANDS; band++) {
-        const bandX = padX + band * (bandWidth + bandGap);
-        for (let sub = 0; sub < 2; sub++) {
-          const col = band * 2 + sub;
-          const x = bandX + sub * (colWidth + colPairGap);
-
-          const litCount = Math.round(levels[col] * NUM_SEGMENTS);
-          const peakIndex = Math.min(
-            NUM_SEGMENTS - 1,
-            Math.max(0, Math.round(peaks[col] * NUM_SEGMENTS) - 1)
-          );
-          const showPeak = isPlaying && mode !== 'calm' && peakIndex >= litCount && peaks[col] > 0.14;
-
-          for (let seg = 0; seg < NUM_SEGMENTS; seg++) {
-            const y = padTop + (NUM_SEGMENTS - 1 - seg) * (segHeight + segGap);
-            const isLit = seg < litCount;
-            const isPeakCap = showPeak && seg === peakIndex;
-
-            if (isLit || isPeakCap) {
-              const { fill, glow } = segmentColor(seg);
-              ctx.save();
-              ctx.shadowColor = glow;
-              ctx.shadowBlur = isPeakCap ? 7 : 5;
-              ctx.fillStyle = fill;
-              ctx.fillRect(x, y, colWidth, segHeight);
-              ctx.restore();
-            } else {
-              // Unlit ghost VFD phosphor matrix
-              ctx.fillStyle = seg === 7 || seg === 8
-                ? 'rgba(239, 68, 68, 0.09)'
-                : 'rgba(255, 255, 255, 0.055)';
-              ctx.fillRect(x, y, colWidth, segHeight);
-            }
-          }
-        }
-      }
-
-      if (!reducedMotion) {
-        rafId = window.requestAnimationFrame(drawFrame);
+        paintColumn(col, litCount, peakIndex, showPeak);
       }
     };
 
-    rafId = window.requestAnimationFrame(drawFrame);
+    const drawLoop = (now: number) => {
+      stepAndPaint(now);
+      if (!reducedMotion) {
+        rafId = window.requestAnimationFrame(drawLoop);
+      }
+    };
+
+    // Paint immediately on mount/state change so the EQ is visible on frame 0 even under reduced motion
+    stepAndPaint(performance.now());
+    if (!reducedMotion) {
+      rafId = window.requestAnimationFrame(drawLoop);
+    }
+
+    const handleResumeVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        lastTime = performance.now();
+        stepAndPaint(lastTime);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResumeVisibility);
+    window.addEventListener('pageshow', handleResumeVisibility);
 
     return () => {
-      window.cancelAnimationFrame(rafId);
-      ro.disconnect();
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+      }
+      document.removeEventListener('visibilitychange', handleResumeVisibility);
+      window.removeEventListener('pageshow', handleResumeVisibility);
     };
   }, [isPlaying, isBuffering, status, volume, muted, mode, trackSeed]);
 
@@ -262,7 +243,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
       {/* Top Alpine VFD Indicator Row */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">
         <div className="flex items-center gap-2.5 font-mono text-[11px] tabular-nums">
-          <span className="px-1.5 py-0.5 rounded-xs bg-amber-400 text-[#0B0A09] font-bold tracking-wider">
+          <span className="px-1.5 py-0.5 rounded-[2px] bg-amber-400 text-[#0B0A09] font-bold tracking-wider">
             EQ
           </span>
           <span className="text-[#F4D57D] font-semibold tracking-[0.14em]">
@@ -282,7 +263,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
           </span>
         </div>
 
-        {/* Display Mode Controls (inspired by Alpine VFD top curve indicators) */}
+        {/* Display Mode Controls */}
         <div
           role="group"
           aria-label="Spectrum display style"
@@ -301,7 +282,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setMode(item.id)}
-                className={`px-2 py-0.5 rounded-xs border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2 py-0.5 rounded-[2px] border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
                     ? 'border-red-400/80 text-cyan-200 bg-red-500/10'
                     : 'border-transparent text-cyan-200/45 hover:text-cyan-200/80'
@@ -314,9 +295,48 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
         </div>
       </div>
 
-      {/* Segmented Alpine VFD Canvas */}
-      <div ref={containerRef} className="relative flex-1 min-h-[124px] w-full my-2">
-        <canvas ref={canvasRef} className="block w-full h-full" />
+      {/* Pure CSS Grid Alpine VFD Matrix (guaranteed non-zero height & zero canvas/Safari bugs) */}
+      <div className="relative flex-1 min-h-[126px] w-full my-2 px-1 py-1">
+        {/* Subtle crimson 0 dB center reference hairline across the VFD glass */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-1 top-1/2 -translate-y-px border-t border-red-500/25"
+        />
+
+        <div
+          aria-hidden="true"
+          className="relative grid grid-cols-7 gap-2 sm:gap-2.5 h-full w-full"
+        >
+          {BAND_LABELS.map((bandLabel, bandIdx) => (
+            <div key={bandLabel} className="grid grid-cols-2 gap-[2px] h-full">
+              {[0, 1].map((sub) => {
+                const col = bandIdx * 2 + sub;
+                return (
+                  <div
+                    key={col}
+                    className="grid grid-rows-[repeat(16,minmax(6px,1fr))] gap-[2px] h-full"
+                  >
+                    {SEGMENT_INDICES_TOP_DOWN.map((seg) => {
+                      const idx = col * NUM_SEGMENTS + seg;
+                      const isZeroDb = seg === 7 || seg === 8;
+                      return (
+                        <span
+                          key={seg}
+                          ref={(node) => {
+                            segElementsRef.current[idx] = node;
+                          }}
+                          className={`block w-full h-full rounded-[1px] ${
+                            isZeroDb ? 'bg-red-500/[0.11]' : 'bg-white/[0.06]'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
       </div>
 
       {/* 7-Band Hz Frequency Scale Row */}
