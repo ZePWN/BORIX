@@ -1559,6 +1559,28 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               </div>
             </label>
 
+            <label className="flex items-start gap-3 pt-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(draftSettings.liveSpectrumEnabled)}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    liveSpectrumEnabled: e.target.checked,
+                  })
+                }
+                className="w-4 h-4 mt-0.5 accent-amber-600"
+              />
+              <div>
+                <span className="text-sm font-medium text-[#1C1917] dark:text-[#F5F1EA]">
+                  Live Audio Spectrum (Real-Time FFT EQ)
+                </span>
+                <p className="text-xs text-[#6B6257] dark:text-[#A1978A]">
+                  Reads the Raspberry Pi audio output monitor to drive the 7-band VFD EQ in real time (~1–3% CPU while a screen is open). Leave off on older Pis or if you prefer the lightweight simulated meter; automatically falls back when no Pi monitor is available.
+                </p>
+              </div>
+            </label>
+
             <div className="pt-3 border-t border-[#E6DFD3] dark:border-[#2B2621] space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label

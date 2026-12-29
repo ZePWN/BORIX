@@ -163,6 +163,7 @@ export const ReadOnlyNowPlaying: React.FC<ReadOnlyNowPlayingProps> = ({
               volume={state.volume}
               muted={state.muted}
               trackSeed={trackSeed}
+              liveSpectrumEnabled={settings.liveSpectrumEnabled}
             />
           </div>
         </div>

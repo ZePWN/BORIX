@@ -487,6 +487,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
               volume={state.volume}
               muted={state.muted}
               trackSeed={trackSeed}
+              liveSpectrumEnabled={settings.liveSpectrumEnabled}
             />
           </div>
         </div>

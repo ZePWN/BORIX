@@ -248,6 +248,7 @@ export function createDefaultSettings(): AudioSettings {
     spotifyCrossfadeSeconds: 0,
     spotifyReshuffleLimit: 5,
     spotifyReshuffleWindowMinutes: 30,
+    liveSpectrumEnabled: false,
   };
 }
 
@@ -478,6 +479,10 @@ class BorixStore {
               Number.isFinite(parsed.settings.spotifyReshuffleWindowMinutes)
                 ? Math.max(5, Math.min(180, Math.round(parsed.settings.spotifyReshuffleWindowMinutes)))
                 : 30,
+            liveSpectrumEnabled:
+              typeof parsed.settings?.liveSpectrumEnabled === 'boolean'
+                ? parsed.settings.liveSpectrumEnabled
+                : false,
           },
           stations:
             Array.isArray(parsed.stations) && parsed.stations.length > 0

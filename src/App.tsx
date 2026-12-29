@@ -37,6 +37,7 @@ const INITIAL_SETTINGS: AudioSettings = {
   spotifyCrossfadeSeconds: 0,
   spotifyReshuffleLimit: 5,
   spotifyReshuffleWindowMinutes: 30,
+  liveSpectrumEnabled: false,
 };
 
 const INITIAL_RESHUFFLE_QUOTA: SpotifyReshuffleQuota = {

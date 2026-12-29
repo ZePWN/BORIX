@@ -6,6 +6,7 @@ import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import express, { type Request, type Response } from 'express';
 import QRCode from 'qrcode';
+import { WebSocketServer } from 'ws';
 import {
   inferRolePreset,
   normalizeUserPermissions,
@@ -60,6 +61,7 @@ import {
   verifyPinHash,
 } from './server/security.ts';
 import { soloistClient } from './server/soloistClient.ts';
+import { spectrumAnalyzer } from './server/spectrumAnalyzer.ts';
 import {
   SESSION_COOKIE_NAME,
   SPOTIFY_AUTHORIZE_URL,
@@ -2738,9 +2740,16 @@ async function startServer(): Promise<void> {
       );
     }
 
+    if (typeof req.body?.liveSpectrumEnabled === 'boolean') {
+      patch.liveSpectrumEnabled = req.body.liveSpectrumEnabled;
+    }
+
     const updated = store.updateSettings(patch);
     if (patch.spotifyCrossfadeSeconds !== undefined) {
       store.syncSoloistCrossfadePrefs(updated.spotifyCrossfadeSeconds);
+    }
+    if (patch.liveSpectrumEnabled !== undefined) {
+      spectrumAnalyzer.setEnabled(updated.liveSpectrumEnabled);
     }
     audioController.syncSettings(updated);
     audioController.broadcast('settings', updated);
@@ -3161,6 +3170,54 @@ async function startServer(): Promise<void> {
   });
 
   const httpServer = http.createServer(app);
+  const spectrumWss = new WebSocketServer({ noServer: true });
+
+  spectrumAnalyzer.setEnabled(Boolean(store.getSettings().liveSpectrumEnabled));
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      const hostHeader = req.headers.host || 'localhost';
+      pathname = new URL(req.url || '/', `http://${hostHeader}`).pathname;
+    } catch {
+      return;
+    }
+    if (pathname !== '/ws/spectrum') {
+      // Leave other upgrade paths (e.g. Vite) untouched
+      return;
+    }
+
+    // Validate same-origin for browser WebSocket upgrades
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader.length > 0) {
+      const allowedOrigins = new Set<string>();
+      const appUrl = process.env.APP_URL?.trim();
+      if (appUrl) {
+        try {
+          allowedOrigins.add(new URL(appUrl).origin);
+        } catch {
+          // Ignore malformed APP_URL
+        }
+      }
+      const host = (req.headers['x-forwarded-host'] || req.headers.host || '')
+        .toString()
+        .split(',')[0]
+        .trim();
+      if (host) {
+        allowedOrigins.add(`https://${host}`);
+        allowedOrigins.add(`http://${host}`);
+      }
+      if (!allowedOrigins.has(originHeader)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    spectrumWss.handleUpgrade(req, socket, head, (ws) => {
+      spectrumAnalyzer.addClient(ws);
+    });
+  });
 
   // ---------------------------------------------------------------------------
   // Frontend Mounting (Vite middleware in dev, static dist in production)
@@ -3220,6 +3277,7 @@ async function startServer(): Promise<void> {
 
   const gracefulExit = () => {
     scheduleEngine.stop();
+    spectrumAnalyzer.shutdown();
     soloistClient.shutdown();
     audioController.shutdown();
     httpServer.close(() => process.exit(0));

@@ -9,6 +9,7 @@ interface VfdSpectrumProps {
   volume: number;
   muted: boolean;
   trackSeed: string;
+  liveSpectrumEnabled?: boolean;
 }
 
 const BAND_LABELS = ['63', '160', '400', '1K', '2.5K', '6.3K', '16K'];
@@ -61,8 +62,10 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   volume,
   muted,
   trackSeed,
+  liveSpectrumEnabled = false,
 }) => {
   const [mode, setMode] = useState<VfdMode>('spectrum');
+  const [fftLive, setFftLive] = useState(false);
 
   // Pre-cached DOM element refs for all 14x16 phosphor segments (zero React re-renders per frame,
   // zero canvas/ResizeObserver issues on iPadOS Safari and standalone PWAs).
@@ -75,14 +78,128 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   const levelsRef = useRef<number[]>(Array(NUM_COLS).fill(0.08));
   const peaksRef = useRef<number[]>(Array(NUM_COLS).fill(0.08));
   const peakHoldTimersRef = useRef<number[]>(Array(NUM_COLS).fill(0));
+  const liveFrameRef = useRef<Float32Array | null>(null);
+  const liveActiveRef = useRef(false);
+  const liveLastFrameAtRef = useRef(0);
 
   const isPlaying = status === 'playing';
   const isBuffering = status === 'buffering';
 
+  // Optional live 7-band binary FFT WebSocket stream from Raspberry Pi PipeWire/PulseAudio monitor
+  useEffect(() => {
+    if (!liveSpectrumEnabled) {
+      liveActiveRef.current = false;
+      liveFrameRef.current = null;
+      setFftLive(false);
+      return;
+    }
+
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let retryDelay = 1500;
+    const decoded = new Float32Array(NUM_BANDS);
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, retryDelay);
+      retryDelay = Math.min(10000, retryDelay * 1.5);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      try {
+        ws = new WebSocket(`${proto}//${window.location.host}/ws/spectrum`);
+        ws.binaryType = 'arraybuffer';
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+
+      ws.onopen = () => {
+        retryDelay = 1500;
+      };
+
+      ws.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          if (event.data.byteLength === NUM_BANDS) {
+            const bytes = new Uint8Array(event.data);
+            for (let b = 0; b < NUM_BANDS; b++) {
+              decoded[b] = bytes[b] / 255;
+            }
+            liveFrameRef.current = decoded;
+            liveLastFrameAtRef.current = performance.now();
+            if (!liveActiveRef.current) {
+              liveActiveRef.current = true;
+              setFftLive(true);
+            }
+          }
+          return;
+        }
+        if (typeof event.data === 'string') {
+          try {
+            const msg = JSON.parse(event.data) as { type?: string; active?: boolean };
+            if (msg.type === 'status') {
+              const nextActive = Boolean(msg.active);
+              liveActiveRef.current = nextActive;
+              setFftLive(nextActive);
+              if (!nextActive) {
+                liveFrameRef.current = null;
+              }
+            }
+          } catch {
+            // Ignore malformed status frame
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        ws = null;
+        liveActiveRef.current = false;
+        liveFrameRef.current = null;
+        setFftLive(false);
+        scheduleReconnect();
+      };
+
+      ws.onerror = () => {
+        try {
+          ws?.close();
+        } catch {
+          // Ignore
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+      }
+      liveActiveRef.current = false;
+      liveFrameRef.current = null;
+      setFftLive(false);
+    };
+  }, [liveSpectrumEnabled]);
+
   useEffect(() => {
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     const seedOffset = hashString(trackSeed || 'BORIX') * 0.017;
-    const tickMs = reducedMotion ? 140 : 50;
+    // Crisp hardware-style tick rate (~60 fps normal, ~42 fps reduced motion) using
+    // setInterval so iPadOS Safari never stalls the meter when rAF is throttled or Reduce Motion is on.
+    const tickMs = reducedMotion ? 24 : 16;
 
     let timerId: number | null = null;
     let lastTime = performance.now();
@@ -126,7 +243,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
     };
 
     const stepAndPaint = (now: number): boolean => {
-      const dt = Math.min(0.2, Math.max(0.016, (now - lastTime) / 1000));
+      const dt = Math.min(0.08, Math.max(0.008, (now - lastTime) / 1000));
       lastTime = now;
 
       const t = now * 0.001;
@@ -134,64 +251,73 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
       const peaks = peaksRef.current;
       const holdTimers = peakHoldTimersRef.current;
 
-      // Volume scales energy gently so quiet listening still animates nicely
-      const volFactor = muted ? 0.14 : 0.38 + (Math.max(0, Math.min(100, volume)) / 100) * 0.62;
-      const modeScale = mode === 'calm' ? 0.68 : reducedMotion ? 0.82 : 1.0;
+      // Volume scales energy gently so quiet listening still shows responsive bars
+      const volFactor = muted ? 0.14 : 0.42 + (Math.max(0, Math.min(100, volume)) / 100) * 0.58;
+      const modeScale = mode === 'calm' ? 0.72 : 1.0;
       const idleTarget = status === 'paused' ? 0.12 : 0.06;
-      let isSettled = !isPlaying && !isBuffering;
+
+      const liveFrame =
+        liveSpectrumEnabled &&
+        liveActiveRef.current &&
+        liveFrameRef.current &&
+        now - liveLastFrameAtRef.current < 1500
+          ? liveFrameRef.current
+          : null;
+
+      // Idle / paused / stopped snap immediately unless real FFT audio is actively streaming
+      if (!isPlaying && !isBuffering && !liveFrame) {
+        for (let col = 0; col < NUM_COLS; col++) {
+          levels[col] = idleTarget;
+          peaks[col] = idleTarget;
+          holdTimers[col] = 0;
+          paintColumn(col, Math.round(idleTarget * NUM_SEGMENTS), 0, false);
+        }
+        return true;
+      }
 
       for (let col = 0; col < NUM_COLS; col++) {
         const band = Math.floor(col / 2);
         const isRight = col % 2 === 1;
         let target = idleTarget;
 
-        if (isPlaying) {
-          const speed = reducedMotion ? 0.45 : mode === 'calm' ? 0.55 : 1.0;
+        if (liveFrame) {
+          // Real live audio FFT band level with subtle dual-column balance for classic Alpine VFD width
+          const base = liveFrame[band] ?? 0;
+          const pairBalance = isRight ? 0.96 : 1.0;
+          target = Math.max(0.04, Math.min(1.0, base * pairBalance * modeScale));
+        } else if (isPlaying) {
+          const speed = mode === 'calm' ? 0.75 : reducedMotion ? 0.95 : 1.15;
           const phase = band * 1.13 + (isRight ? 0.34 : 0) + seedOffset;
           const beatPulse =
-            !reducedMotion && band <= 1
-              ? Math.pow(0.5 + 0.5 * Math.sin(t * 4.4 * speed + seedOffset), 2.4) * 0.34
+            band <= 1
+              ? Math.pow(0.5 + 0.5 * Math.sin(t * 5.2 * speed + seedOffset), 2.8) * 0.38
               : 0;
-          const waveA = 0.5 + 0.5 * Math.sin(t * (2.6 + band * 0.65) * speed + phase);
-          const waveB = 0.5 + 0.5 * Math.sin(t * (5.1 + band * 1.18) * speed - phase * 1.7);
-          const waveC = reducedMotion
-            ? 0.5
-            : 0.5 + 0.5 * Math.cos(t * (8.2 + band * 0.9) * speed + col * 0.8);
-          const raw = (waveA * 0.42 + waveB * 0.36 + waveC * 0.22 + beatPulse) * BAND_WEIGHTS[band];
+          const waveA = 0.5 + 0.5 * Math.sin(t * (3.4 + band * 0.8) * speed + phase);
+          const waveB = 0.5 + 0.5 * Math.sin(t * (6.8 + band * 1.35) * speed - phase * 1.7);
+          const waveC = 0.5 + 0.5 * Math.cos(t * (10.5 + band * 1.1) * speed + col * 0.8);
+          const raw = (waveA * 0.4 + waveB * 0.36 + waveC * 0.24 + beatPulse) * BAND_WEIGHTS[band];
           target = Math.max(0.14, Math.min(0.98, raw * volFactor * modeScale));
         } else if (isBuffering) {
-          const sweepSpeed = reducedMotion ? 2.4 : 5;
-          const sweep = 0.5 + 0.5 * Math.sin(t * sweepSpeed - col * 0.45);
-          target = 0.1 + sweep * (reducedMotion ? 0.18 : 0.28);
+          const sweep = 0.5 + 0.5 * Math.sin(t * 6.5 - col * 0.45);
+          target = 0.1 + sweep * 0.3;
         }
 
-        const smoothing =
-          target > levels[col]
-            ? reducedMotion || mode === 'calm'
-              ? 6.5
-              : 15
-            : reducedMotion || mode === 'calm'
-              ? 3.2
-              : 6.5;
-        levels[col] += (target - levels[col]) * Math.min(1, dt * smoothing);
+        // Instant attack (zero lag), crisp fast linear falloff like real VFD hardware
+        if (target >= levels[col]) {
+          levels[col] = target;
+        } else {
+          const barFallRate = mode === 'calm' ? 1.8 : 3.4;
+          levels[col] = Math.max(target, levels[col] - dt * barFallRate);
+        }
 
         if (levels[col] >= peaks[col]) {
           peaks[col] = levels[col];
-          holdTimers[col] = mode === 'peak' ? 0.72 : 0.32;
+          holdTimers[col] = mode === 'peak' ? 0.55 : 0.18;
         } else if (holdTimers[col] > 0) {
           holdTimers[col] -= dt;
         } else {
-          const fallRate = mode === 'peak' ? 0.28 : 0.65;
-          peaks[col] = Math.max(levels[col], peaks[col] - dt * fallRate);
-        }
-
-        if (!isPlaying && !isBuffering) {
-          if (Math.abs(levels[col] - target) < 0.01 && Math.abs(peaks[col] - target) < 0.01) {
-            levels[col] = target;
-            peaks[col] = target;
-          } else {
-            isSettled = false;
-          }
+          const peakFallRate = mode === 'peak' ? 0.45 : 1.1;
+          peaks[col] = Math.max(levels[col], peaks[col] - dt * peakFallRate);
         }
 
         const litCount = Math.round(levels[col] * NUM_SEGMENTS);
@@ -199,13 +325,12 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
           NUM_SEGMENTS - 1,
           Math.max(0, Math.round(peaks[col] * NUM_SEGMENTS) - 1)
         );
-        const showPeak =
-          !reducedMotion && isPlaying && mode !== 'calm' && peakIndex >= litCount && peaks[col] > 0.14;
+        const showPeak = isPlaying && mode !== 'calm' && peakIndex >= litCount && peaks[col] > 0.14;
 
         paintColumn(col, litCount, peakIndex, showPeak);
       }
 
-      return isSettled;
+      return false;
     };
 
     const startLoop = () => {
@@ -244,7 +369,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
       document.removeEventListener('visibilitychange', handleResumeVisibility);
       window.removeEventListener('pageshow', handleResumeVisibility);
     };
-  }, [isPlaying, isBuffering, status, volume, muted, mode, trackSeed]);
+  }, [isPlaying, isBuffering, status, volume, muted, mode, trackSeed, liveSpectrumEnabled]);
 
   const sourceLabel =
     source === 'spotify' ? 'SPOTIFY' : source === 'radio' ? 'RADIO' : 'STANDBY';
@@ -252,12 +377,16 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
     status === 'playing'
       ? muted
         ? 'MUTED'
-        : 'LIVE'
+        : fftLive
+          ? 'LIVE · FFT'
+          : 'LIVE'
       : status === 'paused'
         ? 'PAUSED'
         : status === 'buffering'
           ? 'SYNC'
-          : 'IDLE';
+          : fftLive
+            ? 'FFT'
+            : 'IDLE';
 
   return (
     <div

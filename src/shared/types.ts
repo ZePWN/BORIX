@@ -35,6 +35,7 @@ export interface AudioSettings {
   spotifyCrossfadeSeconds: number;
   spotifyReshuffleLimit: number;
   spotifyReshuffleWindowMinutes: number;
+  liveSpectrumEnabled: boolean;
 }
 
 export interface TrackMetadata {
