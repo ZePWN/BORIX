@@ -1818,7 +1818,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                   Signed-out viewers are always read-only
                 </p>
                 <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5 leading-relaxed">
-                  Visitors who have not signed in can only view Live Now Playing (track info, VFD equalizer, and current volume level). Playback and volume controls unlock after signing in with a User PIN or your Admin PIN.
+                  Visitors who have not signed in can only view Live Now Playing (track info, VFD equalizer, and current volume level). Listener PINs unlock playback controls only on authorized devices, while Admin access requires username, password, and 2FA.
                 </p>
               </div>
             </div>

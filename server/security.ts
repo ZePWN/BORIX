@@ -1,18 +1,22 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import type { Request, Response, NextFunction } from 'express';
+import type { PinSessionPolicy } from '../src/shared/types.ts';
+import { store } from './store.ts';
 
 export const DEVICE_TRUST_COOKIE_NAME = 'borix_device_trust';
+export const SESSION_AUTH_COOKIE_NAME = 'borix_session';
 
 export interface SessionRecord {
-  expiresAt: number;
-  role: 'admin' | 'user';
+  expiresAt: number | null; // null = never expire (listener PIN sessions only)
+  role: 'admin' | 'user' | 'pending_2fa';
   userId?: string;
   deviceId?: string | null;
   userLabel: string;
 }
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const PENDING_2FA_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const sessions = new Map<string, SessionRecord>();
 
 // Simple sliding-window rate limiter for authentication & 2FA endpoints
@@ -140,21 +144,49 @@ export function isTrustedRequestOrigin(req: Request): boolean {
 }
 
 export function createSession(
-  role: 'admin' | 'user',
+  role: 'admin' | 'user' | 'pending_2fa',
   userLabel: string,
   userId?: string,
-  deviceId?: string | null
-): string {
+  deviceId?: string | null,
+  policyOverride?: PinSessionPolicy
+): { token: string; expiresAt: number | null } {
   purgeExpiredSessions();
   const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, {
-    expiresAt: Date.now() + SESSION_TTL_MS,
+  const now = Date.now();
+  let expiresAt: number | null;
+
+  if (role === 'admin') {
+    expiresAt = now + ADMIN_SESSION_TTL_MS;
+  } else if (role === 'pending_2fa') {
+    expiresAt = now + PENDING_2FA_SESSION_TTL_MS;
+  } else {
+    const policy = policyOverride ?? store.getPinSessionPolicy();
+    expiresAt = policy.mode === 'never' ? null : now + policy.durationMinutes * 60 * 1000;
+  }
+
+  const record: SessionRecord = {
+    expiresAt,
     role,
     userId,
     deviceId: deviceId ?? null,
     userLabel,
-  });
-  return token;
+  };
+  sessions.set(token, record);
+
+  if (role === 'user') {
+    store.saveListenerSession({
+      id: `sess-${crypto.randomBytes(6).toString('hex')}`,
+      tokenHash: hashTokenSha256(token),
+      role: 'user',
+      userId,
+      userLabel,
+      deviceId: deviceId ?? null,
+      createdAt: now,
+      expiresAt,
+    });
+  }
+
+  return { token, expiresAt };
 }
 
 export function extractBearerToken(req: Request): string | null {
@@ -165,24 +197,60 @@ export function extractBearerToken(req: Request): string | null {
   return token.length > 0 ? token : null;
 }
 
+export function extractSessionToken(req: Request): string | null {
+  const bearer = extractBearerToken(req);
+  if (bearer) return bearer;
+  const cookieVal = req.cookies?.[SESSION_AUTH_COOKIE_NAME];
+  if (typeof cookieVal === 'string' && cookieVal.trim().length >= 32) {
+    return cookieVal.trim();
+  }
+  return null;
+}
+
+export function isCookieAuthenticatedRequest(req: Request): boolean {
+  return !extractBearerToken(req) && typeof req.cookies?.[SESSION_AUTH_COOKIE_NAME] === 'string';
+}
+
 export function getValidSession(token: string | null): SessionRecord | null {
   if (!token) return null;
-  const session = sessions.get(token);
-  if (!session) return null;
-  if (Date.now() > session.expiresAt) {
-    sessions.delete(token);
+  const mem = sessions.get(token);
+  if (mem) {
+    if (mem.expiresAt !== null && Date.now() > mem.expiresAt) {
+      sessions.delete(token);
+      if (mem.role === 'user') {
+        store.deleteListenerSessionByTokenHash(hashTokenSha256(token));
+      }
+      return null;
+    }
+    return mem;
+  }
+
+  // Fallback to persisted listener PIN session store (survives container restarts)
+  const tokenHash = hashTokenSha256(token);
+  const persisted = store.getListenerSessions().find((s) => s.tokenHash === tokenHash);
+  if (!persisted) return null;
+  if (persisted.expiresAt !== null && Date.now() > persisted.expiresAt) {
+    store.deleteListenerSessionByTokenHash(tokenHash);
     return null;
   }
-  return session;
+  const hydrated: SessionRecord = {
+    expiresAt: persisted.expiresAt,
+    role: 'user',
+    userId: persisted.userId,
+    deviceId: persisted.deviceId,
+    userLabel: persisted.userLabel,
+  };
+  sessions.set(token, hydrated);
+  return hydrated;
 }
 
 export function revokeSessionToken(token: string | null): void {
-  if (token) {
-    sessions.delete(token);
-  }
+  if (!token) return;
+  sessions.delete(token);
+  store.deleteListenerSessionByTokenHash(hashTokenSha256(token));
 }
 
-export function revokeSessionsByRole(role: 'admin' | 'user'): void {
+export function revokeSessionsByRole(role: 'admin' | 'user' | 'pending_2fa'): void {
   for (const [key, value] of sessions.entries()) {
     if (value.role === role) {
       sessions.delete(key);
@@ -196,6 +264,7 @@ export function revokeSessionsForUser(userId: string): void {
       sessions.delete(key);
     }
   }
+  store.deleteListenerSessionsForUser(userId);
 }
 
 export function revokeSessionsForDevice(deviceId: string): void {
@@ -204,21 +273,41 @@ export function revokeSessionsForDevice(deviceId: string): void {
       sessions.delete(key);
     }
   }
+  store.deleteListenerSessionsForDevice(deviceId);
+}
+
+export function applyPinSessionPolicyToActiveSessions(policy: PinSessionPolicy): void {
+  store.clampListenerSessionsToPolicy(policy);
+  if (policy.mode === 'never') return;
+  const maxExpiry = Date.now() + policy.durationMinutes * 60 * 1000;
+  for (const [key, value] of sessions.entries()) {
+    if (value.role === 'user' && (value.expiresAt === null || value.expiresAt > maxExpiry)) {
+      sessions.set(key, { ...value, expiresAt: maxExpiry });
+    }
+  }
 }
 
 function purgeExpiredSessions(): void {
   const now = Date.now();
   for (const [key, value] of sessions.entries()) {
-    if (now > value.expiresAt) {
+    if (value.expiresAt !== null && now > value.expiresAt) {
       sessions.delete(key);
     }
   }
 }
 
 export function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  const session = getValidSession(extractBearerToken(req));
+  if (isCookieAuthenticatedRequest(req) && !isTrustedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  const session = getValidSession(extractSessionToken(req));
   if (!session) {
     res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  if (session.role === 'pending_2fa') {
+    res.status(403).json({ error: 'Complete mandatory 2FA setup before accessing Back-Office.' });
     return;
   }
   if (session.role !== 'admin') {
@@ -228,26 +317,58 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
   next();
 }
 
+export function requireAdminOrPending2fa(req: Request, res: Response, next: NextFunction): void {
+  if (isCookieAuthenticatedRequest(req) && !isTrustedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  const session = getValidSession(extractSessionToken(req));
+  if (!session) {
+    res.status(401).json({ error: 'Admin sign-in required to configure 2FA.' });
+    return;
+  }
+  if (session.role !== 'admin' && session.role !== 'pending_2fa') {
+    res.status(403).json({ error: 'Admin privileges required.' });
+    return;
+  }
+  next();
+}
+
 export function createListenerAuthMiddleware(options: {
-  isDeviceAuthRequired: () => boolean;
   isDeviceTrusted: (req: Request) => boolean;
-  isPinRequired: () => boolean;
 }) {
   return (req: Request, res: Response, next: NextFunction): void => {
-    const session = getValidSession(extractBearerToken(req));
-
-    if (options.isDeviceAuthRequired()) {
-      const trusted = options.isDeviceTrusted(req);
-      if (!trusted && session?.role !== 'admin') {
-        res.status(403).json({
-          error: 'This device is not authorized. Sign in with your Admin account and 2FA to unlock controls.',
-        });
-        return;
-      }
+    if (
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      isCookieAuthenticatedRequest(req) &&
+      !isTrustedRequestOrigin(req)
+    ) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
     }
 
-    if (options.isPinRequired() && !session) {
-      res.status(401).json({ error: 'PIN authentication required to access BORIX.' });
+    const session = getValidSession(extractSessionToken(req));
+    if (!session) {
+      res.status(401).json({ error: 'Sign in to control BORIX.' });
+      return;
+    }
+
+    if (session.role === 'pending_2fa') {
+      res.status(403).json({ error: 'Complete mandatory 2FA setup before controlling BORIX.' });
+      return;
+    }
+
+    // Admin sessions (Username + Password + 2FA) work on any device, including untrusted ones
+    if (session.role === 'admin') {
+      next();
+      return;
+    }
+
+    // Listener PIN sessions are strictly limited to authorized devices
+    if (!options.isDeviceTrusted(req)) {
+      res.status(403).json({
+        error: 'This device is not authorized for PIN access. An Admin must authorize it first.',
+      });
       return;
     }
 

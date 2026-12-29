@@ -107,7 +107,14 @@ export interface AlsaDevice {
   description: string;
 }
 
-export type AuthRole = 'admin' | 'user' | null;
+export type AuthRole = 'admin' | 'user' | 'pending_2fa' | null;
+
+export type PinSessionMode = 'duration' | 'never';
+
+export interface PinSessionPolicy {
+  mode: PinSessionMode;
+  durationMinutes: number; // 1 to 525600 (1 minute to 1 year)
+}
 
 export interface UserPinRecord {
   id: string;
@@ -126,6 +133,10 @@ export interface TrustedDeviceRecord {
 
 export interface AdminAuthStatus {
   needsSetup: boolean;
+  requiresAdminSetup: boolean;
+  requiresTotpSetup: boolean;
+  requiresLegacyPinClaim: boolean;
+  pending2faSetup: boolean;
   envManaged: boolean;
   authenticated: boolean;
   role: AuthRole;
@@ -141,6 +152,8 @@ export interface AdminAuthStatus {
   deviceId: string | null;
   trustedDeviceCount: number;
   recoveryCodesRemaining: number;
+  pinSessionPolicy: PinSessionPolicy;
+  sessionExpiresAt: number | null;
 }
 
 export interface SpotifyPlaylistPreset {

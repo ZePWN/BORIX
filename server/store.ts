@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AudioSettings,
+  PinSessionPolicy,
   ScheduleConfig,
   ScheduleDefaultOnSource,
   ScheduleRule,
@@ -42,12 +43,25 @@ export interface StoredSpotifyAccount {
   updatedAt: string;
 }
 
+export interface StoredListenerSession {
+  id: string;
+  tokenHash: string;
+  role: 'user';
+  userId?: string;
+  userLabel: string;
+  deviceId: string | null;
+  createdAt: number;
+  expiresAt: number | null;
+}
+
 interface PersistedConfig {
   version: number;
   adminPinHash: string | null;
   adminAccount: StoredAdminAccount | null;
   requirePinForListeners: boolean;
   requireDeviceAuth: boolean;
+  pinSessionPolicy?: PinSessionPolicy;
+  listenerSessions?: StoredListenerSession[];
   userPins: StoredUserPin[];
   trustedDevices: StoredTrustedDevice[];
   spotifyAccount: StoredSpotifyAccount | null;
@@ -60,6 +74,25 @@ interface PersistedConfig {
   schedules?: ScheduleRule[];
   settings: AudioSettings;
   stations: Station[];
+}
+
+export const DEFAULT_PIN_SESSION_POLICY: PinSessionPolicy = {
+  mode: 'duration',
+  durationMinutes: 12 * 60, // 12 hours default
+};
+
+export function normalizePinSessionPolicy(raw: unknown): PinSessionPolicy {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_PIN_SESSION_POLICY };
+  }
+  const obj = raw as { mode?: unknown; durationMinutes?: unknown };
+  const mode = obj.mode === 'never' ? 'never' : 'duration';
+  const rawMinutes = Number(obj.durationMinutes);
+  const durationMinutes =
+    Number.isFinite(rawMinutes) && rawMinutes >= 1
+      ? Math.max(1, Math.min(525600, Math.round(rawMinutes)))
+      : DEFAULT_PIN_SESSION_POLICY.durationMinutes;
+  return { mode, durationMinutes };
 }
 
 export function getServerSystemTimezone(): string {
@@ -290,7 +323,19 @@ class BorixStore {
           adminPinHash: typeof parsed.adminPinHash === 'string' ? parsed.adminPinHash : null,
           adminAccount,
           requirePinForListeners: Boolean(parsed.requirePinForListeners),
-          requireDeviceAuth: Boolean(parsed.requireDeviceAuth),
+          requireDeviceAuth: true,
+          pinSessionPolicy: normalizePinSessionPolicy(parsed.pinSessionPolicy),
+          listenerSessions: Array.isArray(parsed.listenerSessions)
+            ? parsed.listenerSessions.filter(
+                (s): s is StoredListenerSession =>
+                  Boolean(s) &&
+                  typeof s.id === 'string' &&
+                  typeof s.tokenHash === 'string' &&
+                  s.role === 'user' &&
+                  typeof s.userLabel === 'string' &&
+                  (s.expiresAt === null || (typeof s.expiresAt === 'number' && s.expiresAt > Date.now()))
+              )
+            : [],
           userPins: Array.isArray(parsed.userPins)
             ? parsed.userPins.filter(
                 (u): u is StoredUserPin =>
@@ -422,7 +467,9 @@ class BorixStore {
       adminPinHash: null,
       adminAccount: null,
       requirePinForListeners: false,
-      requireDeviceAuth: false,
+      requireDeviceAuth: true,
+      pinSessionPolicy: { ...DEFAULT_PIN_SESSION_POLICY },
+      listenerSessions: [],
       userPins: [],
       trustedDevices: [],
       spotifyAccount: null,
@@ -527,7 +574,7 @@ class BorixStore {
     if (!this.config.adminAccount) return;
     this.config = {
       ...this.config,
-      requireDeviceAuth: false,
+      requireDeviceAuth: true,
       adminAccount: {
         ...this.config.adminAccount,
         totpSecretEnc: null,
@@ -578,13 +625,93 @@ class BorixStore {
   }
 
   public getRequireDeviceAuth(): boolean {
-    return this.config.requireDeviceAuth;
+    return true;
   }
 
-  public setRequireDeviceAuth(required: boolean): boolean {
-    this.config = { ...this.config, requireDeviceAuth: required };
+  public setRequireDeviceAuth(_required: boolean): boolean {
+    this.config = { ...this.config, requireDeviceAuth: true };
     this.saveConfig(this.config);
-    return this.config.requireDeviceAuth;
+    return true;
+  }
+
+  // PIN Session Timeout Policy
+  public getPinSessionPolicy(): PinSessionPolicy {
+    return normalizePinSessionPolicy(this.config.pinSessionPolicy);
+  }
+
+  public setPinSessionPolicy(policy: PinSessionPolicy): PinSessionPolicy {
+    const normalized = normalizePinSessionPolicy(policy);
+    this.config = { ...this.config, pinSessionPolicy: normalized };
+    this.saveConfig(this.config);
+    return normalized;
+  }
+
+  // Persisted Listener Sessions (SHA-256 token hashes only)
+  public getListenerSessions(): StoredListenerSession[] {
+    const now = Date.now();
+    return (this.config.listenerSessions ?? [])
+      .filter((s) => s.expiresAt === null || s.expiresAt > now)
+      .map((s) => ({ ...s }));
+  }
+
+  public saveListenerSession(session: StoredListenerSession): void {
+    const now = Date.now();
+    const active = (this.config.listenerSessions ?? []).filter(
+      (s) => s.tokenHash !== session.tokenHash && (s.expiresAt === null || s.expiresAt > now)
+    );
+    // Cap persisted listener sessions at 64 to keep config compact on SD cards
+    const next = [session, ...active].slice(0, 64);
+    this.config = { ...this.config, listenerSessions: next };
+    this.saveConfig(this.config);
+  }
+
+  public deleteListenerSessionByTokenHash(tokenHash: string): boolean {
+    const existing = this.config.listenerSessions ?? [];
+    const remaining = existing.filter((s) => s.tokenHash !== tokenHash);
+    if (remaining.length === existing.length) return false;
+    this.config = { ...this.config, listenerSessions: remaining };
+    this.saveConfig(this.config);
+    return true;
+  }
+
+  public deleteListenerSessionsForDevice(deviceId: string): boolean {
+    const existing = this.config.listenerSessions ?? [];
+    const remaining = existing.filter((s) => s.deviceId !== deviceId);
+    if (remaining.length === existing.length) return false;
+    this.config = { ...this.config, listenerSessions: remaining };
+    this.saveConfig(this.config);
+    return true;
+  }
+
+  public deleteListenerSessionsForUser(userId: string): boolean {
+    const existing = this.config.listenerSessions ?? [];
+    const remaining = existing.filter((s) => s.userId !== userId);
+    if (remaining.length === existing.length) return false;
+    this.config = { ...this.config, listenerSessions: remaining };
+    this.saveConfig(this.config);
+    return true;
+  }
+
+  public clampListenerSessionsToPolicy(policy: PinSessionPolicy): void {
+    const existing = this.config.listenerSessions ?? [];
+    if (existing.length === 0) return;
+    if (policy.mode === 'never') {
+      // Existing sessions keep their current expiry; new logins never expire
+      return;
+    }
+    const maxExpiry = Date.now() + policy.durationMinutes * 60 * 1000;
+    let changed = false;
+    const next = existing.map((s) => {
+      if (s.expiresAt === null || s.expiresAt > maxExpiry) {
+        changed = true;
+        return { ...s, expiresAt: maxExpiry };
+      }
+      return s;
+    });
+    if (changed) {
+      this.config = { ...this.config, listenerSessions: next };
+      this.saveConfig(this.config);
+    }
   }
 
   // Trusted Devices (Stay trusted until explicitly revoked in Back-Office)

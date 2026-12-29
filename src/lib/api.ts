@@ -4,6 +4,7 @@ import type {
   AudioDriverMode,
   AudioSettings,
   BorixBootstrapPayload,
+  PinSessionPolicy,
   PlaybackState,
   ScheduleActionType,
   ScheduleConfig,
@@ -422,6 +423,33 @@ export const borixApi = {
     });
   },
 
+  setupAdminAccount(payload: {
+    username: string;
+    password: string;
+    legacyPin?: string;
+  }): Promise<{ token: string; requiresTotpSetup: boolean; auth: AdminAuthStatus }> {
+    return requestJson('/api/auth/admin/setup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  loginAdmin(payload: {
+    username: string;
+    password: string;
+    code?: string;
+  }): Promise<{
+    token: string;
+    requiresTotpSetup: boolean;
+    usedRecoveryCode?: boolean;
+    auth: AdminAuthStatus;
+  }> {
+    return requestJson('/api/auth/admin/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   loginPin(pin: string): Promise<{ token: string; auth: AdminAuthStatus }> {
     return requestJson('/api/auth/login', {
       method: 'POST',
@@ -429,7 +457,7 @@ export const borixApi = {
     });
   },
 
-  logout(token: string): Promise<{ ok: boolean; auth: AdminAuthStatus }> {
+  logout(token: string | null): Promise<{ ok: boolean; auth: AdminAuthStatus }> {
     return requestJson('/api/auth/logout', { method: 'POST' }, token);
   },
 
@@ -490,9 +518,14 @@ export const borixApi = {
   },
 
   updateAccessPolicy(
-    patch: { requirePinForListeners?: boolean; requireDeviceAuth?: boolean },
+    patch: { requirePinForListeners?: boolean; requireDeviceAuth?: boolean; pinSessionPolicy?: PinSessionPolicy },
     adminToken: string
-  ): Promise<{ requirePinForListeners: boolean; requireDeviceAuth: boolean }> {
+  ): Promise<{
+    requirePinForListeners: boolean;
+    requireDeviceAuth: boolean;
+    pinSessionPolicy: PinSessionPolicy;
+    auth: AdminAuthStatus;
+  }> {
     return requestJson(
       '/api/auth/policy',
       {
@@ -525,12 +558,13 @@ export const borixApi = {
   },
 
   verifyTotpSetup(
-    payload: { code: string; deviceLabel: string },
+    payload: { code: string; deviceLabel: string; authorizeDevice?: boolean },
     adminToken: string
   ): Promise<{
     ok: boolean;
+    token: string | null;
     recoveryCodes: string[];
-    device: TrustedDeviceRecord;
+    device: TrustedDeviceRecord | null;
     auth: AdminAuthStatus;
     devices: TrustedDeviceRecord[];
   }> {
@@ -598,6 +632,7 @@ export const borixApi = {
     adminUsername: string | null;
     totpEnabled: boolean;
     recoveryCodesRemaining: number;
+    pinSessionPolicy: PinSessionPolicy;
   }> {
     return requestJson('/api/auth/devices', {}, adminToken);
   },

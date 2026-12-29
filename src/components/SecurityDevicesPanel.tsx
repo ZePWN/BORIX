@@ -1,16 +1,55 @@
 import React, { useEffect, useState } from 'react';
 import {
   Check,
+  Clock,
   Copy,
   KeyRound,
+  Lock,
   RefreshCw,
   Shield,
   ShieldCheck,
   Smartphone,
   Trash2,
 } from 'lucide-react';
-import type { AdminAuthStatus, TrustedDeviceRecord } from '../shared/types';
+import type { AdminAuthStatus, PinSessionPolicy, TrustedDeviceRecord } from '../shared/types';
 import { borixApi } from '../lib/api';
+
+const TIMEOUT_PRESETS: { label: string; minutes: number }[] = [
+  { label: '15m', minutes: 15 },
+  { label: '1h', minutes: 60 },
+  { label: '8h', minutes: 8 * 60 },
+  { label: '24h', minutes: 24 * 60 },
+  { label: '7d', minutes: 7 * 24 * 60 },
+  { label: '30d', minutes: 30 * 24 * 60 },
+];
+
+type DurationUnit = 'minutes' | 'hours' | 'days';
+
+function splitDurationMinutes(totalMinutes: number): { value: number; unit: DurationUnit } {
+  if (totalMinutes >= 1440 && totalMinutes % 1440 === 0) {
+    return { value: totalMinutes / 1440, unit: 'days' };
+  }
+  if (totalMinutes >= 60 && totalMinutes % 60 === 0) {
+    return { value: totalMinutes / 60, unit: 'hours' };
+  }
+  return { value: Math.max(1, totalMinutes), unit: 'minutes' };
+}
+
+function toTotalMinutes(value: number, unit: DurationUnit): number {
+  const safe = Math.max(1, Math.round(value));
+  if (unit === 'days') return Math.min(525600, safe * 1440);
+  if (unit === 'hours') return Math.min(525600, safe * 60);
+  return Math.min(525600, safe);
+}
+
+function formatPolicySummary(policy: PinSessionPolicy): string {
+  if (policy.mode === 'never') {
+    return 'Authorized devices stay signed in until explicitly locked, the device is revoked, or the listener PIN is deleted.';
+  }
+  const { value, unit } = splitDurationMinutes(policy.durationMinutes);
+  const label = value === 1 ? unit.slice(0, -1) : unit;
+  return `Authorized devices stay signed in for ${value} ${label} before listeners must re-enter a PIN.`;
+}
 
 interface SecurityDevicesPanelProps {
   auth: AdminAuthStatus;
@@ -52,24 +91,43 @@ export const SecurityDevicesPanel: React.FC<SecurityDevicesPanelProps> = ({
   // Trusted Devices State
   const [devices, setDevices] = useState<TrustedDeviceRecord[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(true);
-  const [requireDeviceAuth, setRequireDeviceAuth] = useState(auth.requireDeviceAuth);
   const [trustLabel, setTrustLabel] = useState('');
   const [deviceBusy, setDeviceBusy] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
+
+  // PIN Session Timeout Policy State
+  const initialSplit = splitDurationMinutes(auth.pinSessionPolicy?.durationMinutes ?? 720);
+  const [timeoutMode, setTimeoutMode] = useState<'duration' | 'never'>(
+    auth.pinSessionPolicy?.mode ?? 'duration'
+  );
+  const [customValue, setCustomValue] = useState<string>(String(initialSplit.value));
+  const [customUnit, setCustomUnit] = useState<DurationUnit>(initialSplit.unit);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+
+  const syncPolicyState = (policy: PinSessionPolicy) => {
+    setTimeoutMode(policy.mode);
+    const split = splitDurationMinutes(policy.durationMinutes);
+    setCustomValue(String(split.value));
+    setCustomUnit(split.unit);
+  };
 
   const loadDevices = async () => {
     setDevicesLoading(true);
     try {
       const res = await borixApi.listTrustedDevices(adminToken);
       setDevices(res.devices);
-      setRequireDeviceAuth(res.requireDeviceAuth);
+      if (res.pinSessionPolicy) {
+        syncPolicyState(res.pinSessionPolicy);
+      }
       onAuthUpdated({
-        requireDeviceAuth: res.requireDeviceAuth,
+        requireDeviceAuth: true,
         hasAdminAccount: res.hasAdminAccount,
         adminUsername: res.adminUsername,
         totpEnabled: res.totpEnabled,
         trustedDeviceCount: res.devices.length,
         recoveryCodesRemaining: res.recoveryCodesRemaining,
+        ...(res.pinSessionPolicy ? { pinSessionPolicy: res.pinSessionPolicy } : {}),
       });
     } catch {
       // Ignore transient fetch failure
@@ -156,9 +214,12 @@ export const SecurityDevicesPanel: React.FC<SecurityDevicesPanelProps> = ({
       setVerifyCode('');
       setRecoveryCodes(res.recoveryCodes);
       setDevices(res.devices);
-      setRequireDeviceAuth(res.auth.requireDeviceAuth);
       onAuthUpdated(res.auth);
-      onNotify('Authenticator 2FA activated and this browser is now a Trusted Device.');
+      onNotify(
+        res.auth.deviceTrusted
+          ? 'Authenticator 2FA activated and this browser is now an authorized device.'
+          : 'Authenticator 2FA activated.'
+      );
     } catch (err) {
       setTotpError(err instanceof Error ? err.message : 'Verification failed.');
     } finally {
@@ -185,9 +246,8 @@ export const SecurityDevicesPanel: React.FC<SecurityDevicesPanelProps> = ({
           adminToken
         );
         onAuthUpdated(res.auth);
-        setRequireDeviceAuth(false);
         setRecoveryCodes(null);
-        onNotify('Authenticator 2FA and remote device lock disabled.');
+        onNotify('Authenticator 2FA cleared. Re-enrollment will be required on next Admin login.');
       }
       setManageMode('none');
       setManagePassword('');
@@ -199,19 +259,44 @@ export const SecurityDevicesPanel: React.FC<SecurityDevicesPanelProps> = ({
     }
   };
 
-  const handleToggleDeviceAuth = async (nextRequired: boolean) => {
-    setDeviceError(null);
+  const handleSavePinTimeout = async (overridePolicy?: PinSessionPolicy) => {
+    setPolicyError(null);
+    let nextPolicy: PinSessionPolicy;
+    if (overridePolicy) {
+      nextPolicy = overridePolicy;
+    } else if (timeoutMode === 'never') {
+      nextPolicy = {
+        mode: 'never',
+        durationMinutes: auth.pinSessionPolicy?.durationMinutes ?? 720,
+      };
+    } else {
+      const parsed = Number(customValue);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        setPolicyError('Enter a duration of at least 1.');
+        return;
+      }
+      const totalMinutes = toTotalMinutes(parsed, customUnit);
+      if (totalMinutes > 525600) {
+        setPolicyError('Maximum duration is 365 days.');
+        return;
+      }
+      nextPolicy = { mode: 'duration', durationMinutes: totalMinutes };
+    }
+
+    setPolicyBusy(true);
     try {
-      const res = await borixApi.updateAccessPolicy({ requireDeviceAuth: nextRequired }, adminToken);
-      setRequireDeviceAuth(res.requireDeviceAuth);
-      onAuthUpdated({ requireDeviceAuth: res.requireDeviceAuth });
+      const res = await borixApi.updateAccessPolicy({ pinSessionPolicy: nextPolicy }, adminToken);
+      syncPolicyState(res.pinSessionPolicy);
+      onAuthUpdated({ pinSessionPolicy: res.pinSessionPolicy });
       onNotify(
-        res.requireDeviceAuth
-          ? 'Unrecognized devices now see Read-Only Now Playing until authorized with 2FA.'
-          : 'Device authorization check paused.'
+        res.pinSessionPolicy.mode === 'never'
+          ? 'Listener PIN sessions now stay unlocked until locked or revoked.'
+          : 'Updated PIN re-entry timeout for authorized devices.'
       );
     } catch (err) {
-      setDeviceError(err instanceof Error ? err.message : 'Could not update device policy.');
+      setPolicyError(err instanceof Error ? err.message : 'Could not save PIN timeout.');
+    } finally {
+      setPolicyBusy(false);
     }
   };
 
@@ -641,25 +726,18 @@ export const SecurityDevicesPanel: React.FC<SecurityDevicesPanelProps> = ({
           </button>
         </div>
 
-        {/* Enforce Device Authorization Toggle */}
-        <label className="flex items-start gap-3 p-4 rounded-lg border border-[#E6DFD3] dark:border-[#2C2722] bg-[#F7F4EE]/60 dark:bg-[#141210] cursor-pointer">
-          <input
-            type="checkbox"
-            checked={requireDeviceAuth}
-            disabled={!auth.totpEnabled}
-            onChange={(e) => void handleToggleDeviceAuth(e.target.checked)}
-            className="w-4 h-4 mt-0.5 accent-amber-600 disabled:opacity-40"
-          />
+        {/* Always-Enforced Device Authorization Notice */}
+        <div className="flex items-start gap-3 p-4 rounded-lg border border-[#E6DFD3] dark:border-[#2C2722] bg-[#F7F4EE]/60 dark:bg-[#141210]">
+          <Lock className="w-4 h-4 mt-0.5 text-amber-700 dark:text-amber-400 shrink-0" />
           <div>
             <span className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1EA]">
-              Require 2FA device authorization before allowing PIN login or controls
+              PIN login is always restricted to authorized devices
             </span>
             <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5 leading-relaxed">
-              Unrecognized browsers see Read-Only Now Playing until approved by an Admin with 2FA.
-              {!auth.totpEnabled && ' Enable Authenticator 2FA above to activate this protection.'}
+              Unrecognized browsers only see Read-Only Now Playing with Admin Sign In. Administrators can log in on any device using username, password, and 2FA, then authorize that browser below.
             </p>
           </div>
-        </label>
+        </div>
 
         {/* Quick Trust Current Browser (if Admin browser isn't trusted yet) */}
         {!auth.deviceTrusted && (
@@ -733,6 +811,133 @@ export const SecurityDevicesPanel: React.FC<SecurityDevicesPanelProps> = ({
             ))}
           </div>
         )}
+      </section>
+
+      {/* Row 3: PIN Re-Entry Session Timeout */}
+      <section className="rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-5">
+        <div className="flex items-start gap-2.5 pb-4 border-b border-[#EAE4D8] dark:border-[#2A2520]">
+          <Clock className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            <h2 className="font-display text-lg font-bold text-[#1C1917] dark:text-[#F5F1EA]">
+              PIN Session Timeout
+            </h2>
+            <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
+              Choose how long authorized devices stay unlocked before listeners must enter a PIN again. Admin sessions always expire after 12 hours and require 2FA.
+            </p>
+          </div>
+        </div>
+
+        {/* Presets + Never Expire */}
+        <div className="flex flex-wrap items-center gap-2">
+          {TIMEOUT_PRESETS.map((preset) => {
+            const active =
+              timeoutMode === 'duration' &&
+              toTotalMinutes(Number(customValue) || 0, customUnit) === preset.minutes;
+            return (
+              <button
+                key={preset.label}
+                type="button"
+                disabled={policyBusy}
+                onClick={() => {
+                  const split = splitDurationMinutes(preset.minutes);
+                  setTimeoutMode('duration');
+                  setCustomValue(String(split.value));
+                  setCustomUnit(split.unit);
+                  void handleSavePinTimeout({ mode: 'duration', durationMinutes: preset.minutes });
+                }}
+                className={`h-9 px-3.5 rounded-lg border text-xs font-mono font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                  active
+                    ? 'border-amber-600 dark:border-amber-400 bg-amber-600 dark:bg-amber-500 text-white dark:text-[#141210]'
+                    : 'border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60'
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            disabled={policyBusy}
+            onClick={() => {
+              setTimeoutMode('never');
+              void handleSavePinTimeout({
+                mode: 'never',
+                durationMinutes: auth.pinSessionPolicy?.durationMinutes ?? 720,
+              });
+            }}
+            className={`h-9 px-3.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+              timeoutMode === 'never'
+                ? 'border-amber-600 dark:border-amber-400 bg-amber-600 dark:bg-amber-500 text-white dark:text-[#141210]'
+                : 'border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60'
+            }`}
+          >
+            Never Expire
+          </button>
+        </div>
+
+        {/* Custom Duration Input */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setTimeoutMode('duration');
+            const parsed = Number(customValue);
+            const totalMinutes = toTotalMinutes(parsed, customUnit);
+            void handleSavePinTimeout({ mode: 'duration', durationMinutes: totalMinutes });
+          }}
+          className="flex flex-col sm:flex-row sm:items-end gap-3 pt-1"
+        >
+          <div className="sm:w-32">
+            <label className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1">
+              Custom Duration
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              value={customValue}
+              disabled={timeoutMode === 'never'}
+              onChange={(e) => {
+                setTimeoutMode('duration');
+                setCustomValue(e.target.value);
+              }}
+              className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] font-mono tabular-nums text-sm text-[#1C1917] dark:text-[#F5F1EA] disabled:opacity-45"
+            />
+          </div>
+          <div className="sm:w-36">
+            <label className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1">
+              Unit
+            </label>
+            <select
+              value={customUnit}
+              disabled={timeoutMode === 'never'}
+              onChange={(e) => {
+                setTimeoutMode('duration');
+                setCustomUnit(e.target.value as DurationUnit);
+              }}
+              className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] text-sm text-[#1C1917] dark:text-[#F5F1EA] disabled:opacity-45"
+            >
+              <option value="minutes">Minutes</option>
+              <option value="hours">Hours</option>
+              <option value="days">Days</option>
+            </select>
+          </div>
+          <button
+            type="submit"
+            disabled={policyBusy}
+            className="h-10 px-5 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+          >
+            {policyBusy ? 'Saving...' : 'Save Custom Timeout'}
+          </button>
+        </form>
+
+        {policyError && (
+          <p className="text-xs font-medium text-red-700 dark:text-red-400">{policyError}</p>
+        )}
+
+        <p className="text-xs text-[#6B6257] dark:text-[#A1978A] pt-2 border-t border-[#EAE4D8] dark:border-[#2A2520]">
+          Current policy: <strong className="text-[#1C1917] dark:text-[#F5F1EA]">{formatPolicySummary(auth.pinSessionPolicy ?? { mode: 'duration', durationMinutes: 720 })}</strong>
+        </p>
       </section>
     </div>
   );
