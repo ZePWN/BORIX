@@ -10,6 +10,7 @@ interface VfdSpectrumProps {
   muted: boolean;
   trackSeed: string;
   liveSpectrumEnabled?: boolean;
+  embedded?: boolean;
 }
 
 const BAND_LABELS = ['63', '160', '400', '1K', '2.5K', '6.3K', '16K'];
@@ -63,6 +64,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   muted,
   trackSeed,
   liveSpectrumEnabled = false,
+  embedded = false,
 }) => {
   const [mode, setMode] = useState<VfdMode>('spectrum');
   const [fftLive, setFftLive] = useState(false);
@@ -391,7 +393,11 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   return (
     <div
       aria-label="7-Band VFD Graphic Spectrum Analyzer"
-      className="h-full flex flex-col justify-between rounded-lg border border-[#2D2722] bg-[#0B0A09] px-4 py-3.5 shadow-[inset_0_2px_12px_rgba(0,0,0,0.85)] select-none"
+      className={
+        embedded
+          ? 'h-full flex flex-col justify-between rounded-lg border border-[#2D2722] bg-[#0B0A09] px-4 py-3.5 shadow-[inset_0_2px_12px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.04)] lg:rounded-none lg:border-0 lg:bg-transparent lg:shadow-none lg:px-6 lg:py-5 select-none'
+          : 'h-full flex flex-col justify-between rounded-lg border border-[#2D2722] bg-[#0B0A09] px-4 py-3.5 shadow-[inset_0_2px_12px_rgba(0,0,0,0.85)] select-none'
+      }
     >
       {/* Top Alpine VFD Indicator Row */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">

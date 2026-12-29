@@ -9,6 +9,7 @@ interface VfdProgressBarProps {
   source: PlaybackSource;
   serverUpdatedAt?: string;
   isRadioParadise?: boolean;
+  embedded?: boolean;
 }
 
 function readStoredRemainingPref(): boolean {
@@ -37,6 +38,7 @@ export const VfdProgressBar: React.FC<VfdProgressBarProps> = ({
   source,
   serverUpdatedAt,
   isRadioParadise = false,
+  embedded = false,
 }) => {
   const [showRemaining, setShowRemaining] = useState<boolean>(() => readStoredRemainingPref());
   const [segmentCount, setSegmentCount] = useState<number>(44);
@@ -166,7 +168,11 @@ export const VfdProgressBar: React.FC<VfdProgressBarProps> = ({
   return (
     <div
       aria-label="Track playback progress"
-      className="rounded-lg border border-[#2D2722] bg-[#0B0A09] px-3.5 py-2.5 sm:px-4 shadow-[inset_0_2px_10px_rgba(0,0,0,0.85)] select-none"
+      className={
+        embedded
+          ? 'rounded-lg border border-[#2D2722] bg-[#0B0A09] px-3.5 py-2.5 sm:px-4 shadow-[inset_0_2px_10px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.04)] lg:rounded-none lg:border-0 lg:border-t lg:border-white/[0.08] lg:bg-transparent lg:shadow-none lg:px-6 lg:py-3.5 select-none'
+          : 'rounded-lg border border-[#2D2722] bg-[#0B0A09] px-3.5 py-2.5 sm:px-4 shadow-[inset_0_2px_10px_rgba(0,0,0,0.85)] select-none'
+      }
     >
       <div className="flex items-center gap-3 sm:gap-4">
         {/* Left: Clickable Elapsed / Remaining VFD Counter */}
