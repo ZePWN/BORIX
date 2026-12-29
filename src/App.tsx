@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { KeyRound, Moon, ShieldCheck, Smartphone, Sun, X } from 'lucide-react';
+import { CalendarClock, KeyRound, Moon, ShieldCheck, Smartphone, Sun, X } from 'lucide-react';
+import { NO_PERMISSIONS } from './shared/types';
 import type {
   AdminAuthStatus,
   AudioSettings,
@@ -19,6 +20,7 @@ import { SpotifyView } from './components/SpotifyView';
 import { BackOfficeView } from './components/BackOfficeView';
 import { ReadOnlyNowPlaying } from './components/ReadOnlyNowPlaying';
 import { AdminAuthModal } from './components/AdminAuthModal';
+import { ListenerSchedulesModal } from './components/ListenerSchedulesModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { useMediaSessionRemote } from './hooks/useMediaSessionRemote';
 
@@ -96,7 +98,10 @@ const INITIAL_AUTH: AdminAuthStatus = {
   envManaged: false,
   authenticated: false,
   role: null,
+  userId: null,
   userLabel: null,
+  userRole: null,
+  permissions: { ...NO_PERMISSIONS },
   requirePinForListeners: true,
   hasUserPins: false,
   hasAdminAccount: false,
@@ -156,6 +161,7 @@ export default function App() {
   // PIN gate / Switch PIN modal state
   const [showPinModal, setShowPinModal] = useState(false);
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [showListenerSchedules, setShowListenerSchedules] = useState(false);
   const [pendingAdminToken, setPendingAdminToken] = useState<string | null>(null);
   const [gatePin, setGatePin] = useState('');
   const [gateError, setGateError] = useState<string | null>(null);
@@ -266,6 +272,26 @@ export default function App() {
               setSessionToken(null);
               setBootstrapRev((n) => n + 1);
               notify('This device authorization was revoked in Back-Office.');
+            }
+          },
+          onUserRevoked: (payload) => {
+            if (!mounted) return;
+            if (data.auth.userId && payload.userId === data.auth.userId) {
+              setSessionToken(null);
+              setShowListenerSchedules(false);
+              setBootstrapRev((n) => n + 1);
+              notify(
+                payload.reason === 'pin_changed'
+                  ? 'Your PIN code was changed. Please sign in again with the new PIN.'
+                  : 'Your User PIN was revoked by an administrator.'
+              );
+            }
+          },
+          onAuthUpdated: (payload) => {
+            if (!mounted) return;
+            if (data.auth.userId && payload.userId === data.auth.userId) {
+              setBootstrapRev((n) => n + 1);
+              notify('Your permissions were updated by an administrator.');
             }
           },
         });
@@ -623,7 +649,7 @@ export default function App() {
     state: playbackState,
     stations,
     settings,
-    canControl: !isReadOnlyViewer,
+    canControl: !isReadOnlyViewer && (auth.role === 'admin' || auth.permissions.playback),
     onControl: (action) => void handleControl(action),
     onSelectStation: (stationId) => void handleSelectStation(stationId),
   });
@@ -786,8 +812,18 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Utility Action (Theme Toggle) */}
-          <div className="shrink-0">
+          {/* Zone 3: Primary Utility Actions (Listener Schedules + Theme Toggle) */}
+          <div className="shrink-0 flex items-center gap-2">
+            {auth.role === 'user' && auth.permissions.schedules && (
+              <button
+                type="button"
+                onClick={() => setShowListenerSchedules(true)}
+                className="h-9 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              >
+                <CalendarClock className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                <span className="hidden sm:inline">Schedules</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
@@ -899,6 +935,7 @@ export default function App() {
                 onToggleLockScreen={() => void handleToggleLockScreen()}
                 scheduleStatus={scheduleStatus}
                 onAdminTurnOnOverride={() => void handleAdminTurnOnOverride(false)}
+                permissions={auth.permissions}
               />
             )}
 
@@ -923,6 +960,7 @@ export default function App() {
                 onSimulateSpotify={handleSimulateSpotify}
                 onReturnToRadio={handleReturnToRadio}
                 onNotify={notify}
+                permissions={auth.permissions}
               />
             )}
 
@@ -1140,6 +1178,18 @@ export default function App() {
             notify('Signed in with Admin access.');
           }
         }}
+      />
+
+      {/* Lightweight Sleep/Wake Schedules Modal for PIN Users with schedules permission */}
+      <ListenerSchedulesModal
+        open={showListenerSchedules && auth.role === 'user' && auth.permissions.schedules}
+        onClose={() => setShowListenerSchedules(false)}
+        schedules={schedules}
+        scheduleStatus={scheduleStatus}
+        sessionToken={sessionToken}
+        onSchedulesUpdated={setSchedules}
+        onScheduleStatusUpdated={setScheduleStatus}
+        onNotify={notify}
       />
 
       {/* Subtle Toast Confirmation */}

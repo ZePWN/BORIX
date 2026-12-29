@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import type { Request, Response, NextFunction } from 'express';
-import type { PinSessionPolicy } from '../src/shared/types.ts';
+import {
+  FULL_ADMIN_PERMISSIONS,
+  NO_PERMISSIONS,
+  ROLE_PRESET_PERMISSIONS,
+} from '../src/shared/types.ts';
+import type { PinSessionPolicy, UserPermissions, UserRolePreset } from '../src/shared/types.ts';
 import { store } from './store.ts';
 
 export const DEVICE_TRUST_COOKIE_NAME = 'borix_device_trust';
@@ -267,6 +272,39 @@ export function revokeSessionsForUser(userId: string): void {
   store.deleteListenerSessionsForUser(userId);
 }
 
+export function updateListenerSessionLabel(userId: string, newLabel: string): void {
+  for (const [key, value] of sessions.entries()) {
+    if (value.userId === userId && value.role === 'user') {
+      sessions.set(key, { ...value, userLabel: newLabel });
+    }
+  }
+}
+
+export function getEffectiveUserProfile(session: {
+  role: 'admin' | 'user' | 'pending_2fa';
+  userId?: string;
+} | null): { userRole: UserRolePreset | null; permissions: UserPermissions } {
+  if (!session || session.role === 'pending_2fa') {
+    return { userRole: null, permissions: { ...NO_PERMISSIONS } };
+  }
+  if (session.role === 'admin') {
+    return { userRole: null, permissions: { ...FULL_ADMIN_PERMISSIONS } };
+  }
+  if (session.userId) {
+    const userRecord = store.getUserPinById(session.userId);
+    if (userRecord) {
+      return {
+        userRole: userRecord.role,
+        permissions: { ...userRecord.permissions },
+      };
+    }
+  }
+  return {
+    userRole: 'listener',
+    permissions: { ...ROLE_PRESET_PERMISSIONS.listener },
+  };
+}
+
 export function revokeSessionsForDevice(deviceId: string): void {
   for (const [key, value] of sessions.entries()) {
     if (value.deviceId === deviceId) {
@@ -372,6 +410,58 @@ export function createListenerAuthMiddleware(options: {
       return;
     }
 
+    next();
+  };
+}
+
+export function createPermissionMiddleware(
+  permission: keyof UserPermissions,
+  options: { isDeviceTrusted: (req: Request) => boolean }
+) {
+  const friendlyLabels: Record<keyof UserPermissions, string> = {
+    playback: 'playback and station controls',
+    spotify: 'Spotify playlists and reshuffle',
+    volume: 'volume and mute controls',
+    schedules: 'sleep and wake schedules',
+  };
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      isCookieAuthenticatedRequest(req) &&
+      !isTrustedRequestOrigin(req)
+    ) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    const session = getValidSession(extractSessionToken(req));
+    if (!session) {
+      res.status(401).json({ error: 'Sign in to control BORIX.' });
+      return;
+    }
+    if (session.role === 'pending_2fa') {
+      res.status(403).json({ error: 'Complete mandatory 2FA setup before controlling BORIX.' });
+      return;
+    }
+    if (session.role === 'admin') {
+      next();
+      return;
+    }
+    if (!options.isDeviceTrusted(req)) {
+      res.status(403).json({
+        error: 'This device is not authorized for PIN access. An Admin must authorize it first.',
+      });
+      return;
+    }
+
+    const { permissions } = getEffectiveUserProfile(session);
+    if (!permissions[permission]) {
+      res.status(403).json({
+        error: `Your PIN does not have permission for ${friendlyLabels[permission]}.`,
+      });
+      return;
+    }
     next();
   };
 }

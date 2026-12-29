@@ -19,7 +19,9 @@ import type {
   Station,
   StreamQuality,
   TrustedDeviceRecord,
+  UserPermissions,
   UserPinRecord,
+  UserRolePreset,
 } from '../shared/types';
 
 export interface BorixApiError extends Error {
@@ -82,6 +84,8 @@ export interface BorixEventHandlers {
   onSchedules?: (rules: ScheduleRule[]) => void;
   onScheduleStatus?: (status: ScheduleStatus) => void;
   onDeviceRevoked?: (payload: { deviceId: string }) => void;
+  onUserRevoked?: (payload: { userId: string; reason?: string }) => void;
+  onAuthUpdated?: (payload: { userId: string; user: UserPinRecord }) => void;
 }
 
 /**
@@ -167,6 +171,10 @@ export function subscribeBorixEvents(
               handlers.onScheduleStatus?.(JSON.parse(rawData) as ScheduleStatus);
             } else if (eventName === 'deviceRevoked') {
               handlers.onDeviceRevoked?.(JSON.parse(rawData) as { deviceId: string });
+            } else if (eventName === 'userRevoked') {
+              handlers.onUserRevoked?.(JSON.parse(rawData) as { userId: string; reason?: string });
+            } else if (eventName === 'authUpdated') {
+              handlers.onAuthUpdated?.(JSON.parse(rawData) as { userId: string; user: UserPinRecord });
             }
           } catch {
             // Ignore malformed SSE payload
@@ -486,7 +494,8 @@ export const borixApi = {
   createUserPin(
     label: string,
     pin: string,
-    adminToken: string
+    adminToken: string,
+    options?: { role?: UserRolePreset; permissions?: UserPermissions }
   ): Promise<{
     user: UserPinRecord;
     users: UserPinRecord[];
@@ -496,7 +505,37 @@ export const borixApi = {
       '/api/users',
       {
         method: 'POST',
-        body: JSON.stringify({ label, pin }),
+        body: JSON.stringify({
+          label,
+          pin,
+          ...(options?.role ? { role: options.role } : {}),
+          ...(options?.permissions ? { permissions: options.permissions } : {}),
+        }),
+      },
+      adminToken
+    );
+  },
+
+  updateUserPin(
+    id: string,
+    patch: {
+      label?: string;
+      pin?: string;
+      role?: UserRolePreset;
+      permissions?: UserPermissions;
+    },
+    adminToken: string
+  ): Promise<{
+    user: UserPinRecord;
+    users: UserPinRecord[];
+    signedOutSessions: boolean;
+    requirePinForListeners: boolean;
+  }> {
+    return requestJson(
+      `/api/users/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
       },
       adminToken
     );
@@ -843,9 +882,24 @@ export const borixApi = {
     );
   },
 
+  toggleScheduleRule(
+    id: string,
+    enabled: boolean,
+    sessionToken: string | null
+  ): Promise<{ rule: ScheduleRule; rules: ScheduleRule[]; status: ScheduleStatus }> {
+    return requestJson(
+      `/api/schedules/${encodeURIComponent(id)}/toggle`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      },
+      sessionToken
+    );
+  },
+
   setSchedulePower(
     action: 'turn_on' | 'turn_off',
-    adminToken: string,
+    sessionToken: string | null,
     options?: { playDefaultSource?: boolean }
   ): Promise<{ ok: boolean; status: ScheduleStatus; state: PlaybackState }> {
     return requestJson(
@@ -854,7 +908,7 @@ export const borixApi = {
         method: 'POST',
         body: JSON.stringify({ action, playDefaultSource: options?.playDefaultSource }),
       },
-      adminToken
+      sessionToken
     );
   },
 };

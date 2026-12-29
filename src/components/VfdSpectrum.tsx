@@ -82,9 +82,17 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
   useEffect(() => {
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     const seedOffset = hashString(trackSeed || 'BORIX') * 0.017;
+    const tickMs = reducedMotion ? 140 : 50;
 
-    let rafId = 0;
+    let timerId: number | null = null;
     let lastTime = performance.now();
+
+    const clearLoop = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
 
     const paintColumn = (col: number, litCount: number, peakIndex: number, showPeak: boolean) => {
       const elements = segElementsRef.current;
@@ -117,8 +125,8 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
       }
     };
 
-    const stepAndPaint = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.008, (now - lastTime) / 1000));
+    const stepAndPaint = (now: number): boolean => {
+      const dt = Math.min(0.2, Math.max(0.016, (now - lastTime) / 1000));
       lastTime = now;
 
       const t = now * 0.001;
@@ -128,53 +136,61 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
 
       // Volume scales energy gently so quiet listening still animates nicely
       const volFactor = muted ? 0.14 : 0.38 + (Math.max(0, Math.min(100, volume)) / 100) * 0.62;
-      const modeScale = mode === 'calm' ? 0.68 : 1.0;
+      const modeScale = mode === 'calm' ? 0.68 : reducedMotion ? 0.82 : 1.0;
+      const idleTarget = status === 'paused' ? 0.12 : 0.06;
+      let isSettled = !isPlaying && !isBuffering;
 
       for (let col = 0; col < NUM_COLS; col++) {
         const band = Math.floor(col / 2);
         const isRight = col % 2 === 1;
-        let target = 0.06;
+        let target = idleTarget;
 
         if (isPlaying) {
-          if (reducedMotion) {
-            target = (0.38 + 0.24 * Math.sin(band * 0.9 + seedOffset)) * volFactor * modeScale;
-          } else {
-            const speed = mode === 'calm' ? 0.55 : 1.0;
-            const phase = band * 1.13 + (isRight ? 0.34 : 0) + seedOffset;
-            const beatPulse =
-              band <= 1
-                ? Math.pow(0.5 + 0.5 * Math.sin(t * 4.4 * speed + seedOffset), 2.4) * 0.34
-                : 0;
-            const waveA = 0.5 + 0.5 * Math.sin(t * (2.6 + band * 0.65) * speed + phase);
-            const waveB = 0.5 + 0.5 * Math.sin(t * (5.1 + band * 1.18) * speed - phase * 1.7);
-            const waveC = 0.5 + 0.5 * Math.cos(t * (8.2 + band * 0.9) * speed + col * 0.8);
-            const raw = (waveA * 0.42 + waveB * 0.36 + waveC * 0.22 + beatPulse) * BAND_WEIGHTS[band];
-            target = Math.max(0.14, Math.min(0.98, raw * volFactor * modeScale));
-          }
+          const speed = reducedMotion ? 0.45 : mode === 'calm' ? 0.55 : 1.0;
+          const phase = band * 1.13 + (isRight ? 0.34 : 0) + seedOffset;
+          const beatPulse =
+            !reducedMotion && band <= 1
+              ? Math.pow(0.5 + 0.5 * Math.sin(t * 4.4 * speed + seedOffset), 2.4) * 0.34
+              : 0;
+          const waveA = 0.5 + 0.5 * Math.sin(t * (2.6 + band * 0.65) * speed + phase);
+          const waveB = 0.5 + 0.5 * Math.sin(t * (5.1 + band * 1.18) * speed - phase * 1.7);
+          const waveC = reducedMotion
+            ? 0.5
+            : 0.5 + 0.5 * Math.cos(t * (8.2 + band * 0.9) * speed + col * 0.8);
+          const raw = (waveA * 0.42 + waveB * 0.36 + waveC * 0.22 + beatPulse) * BAND_WEIGHTS[band];
+          target = Math.max(0.14, Math.min(0.98, raw * volFactor * modeScale));
         } else if (isBuffering) {
-          const sweep = 0.5 + 0.5 * Math.sin(t * 5 - col * 0.45);
-          target = 0.1 + sweep * 0.28;
-        } else if (status === 'paused') {
-          target = 0.12;
-        } else {
-          target = 0.06;
+          const sweepSpeed = reducedMotion ? 2.4 : 5;
+          const sweep = 0.5 + 0.5 * Math.sin(t * sweepSpeed - col * 0.45);
+          target = 0.1 + sweep * (reducedMotion ? 0.18 : 0.28);
         }
 
-        if (reducedMotion) {
-          levels[col] = target;
-          peaks[col] = target;
-        } else {
-          const smoothing = target > levels[col] ? (mode === 'calm' ? 7 : 15) : mode === 'calm' ? 3.5 : 6.5;
-          levels[col] += (target - levels[col]) * Math.min(1, dt * smoothing);
+        const smoothing =
+          target > levels[col]
+            ? reducedMotion || mode === 'calm'
+              ? 6.5
+              : 15
+            : reducedMotion || mode === 'calm'
+              ? 3.2
+              : 6.5;
+        levels[col] += (target - levels[col]) * Math.min(1, dt * smoothing);
 
-          if (levels[col] >= peaks[col]) {
-            peaks[col] = levels[col];
-            holdTimers[col] = mode === 'peak' ? 0.72 : 0.32;
-          } else if (holdTimers[col] > 0) {
-            holdTimers[col] -= dt;
+        if (levels[col] >= peaks[col]) {
+          peaks[col] = levels[col];
+          holdTimers[col] = mode === 'peak' ? 0.72 : 0.32;
+        } else if (holdTimers[col] > 0) {
+          holdTimers[col] -= dt;
+        } else {
+          const fallRate = mode === 'peak' ? 0.28 : 0.65;
+          peaks[col] = Math.max(levels[col], peaks[col] - dt * fallRate);
+        }
+
+        if (!isPlaying && !isBuffering) {
+          if (Math.abs(levels[col] - target) < 0.01 && Math.abs(peaks[col] - target) < 0.01) {
+            levels[col] = target;
+            peaks[col] = target;
           } else {
-            const fallRate = mode === 'peak' ? 0.28 : 0.65;
-            peaks[col] = Math.max(levels[col], peaks[col] - dt * fallRate);
+            isSettled = false;
           }
         }
 
@@ -188,25 +204,35 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
 
         paintColumn(col, litCount, peakIndex, showPeak);
       }
+
+      return isSettled;
     };
 
-    const drawLoop = (now: number) => {
-      stepAndPaint(now);
-      if (!reducedMotion) {
-        rafId = window.requestAnimationFrame(drawLoop);
-      }
+    const startLoop = () => {
+      if (timerId !== null) return;
+      timerId = window.setInterval(() => {
+        if (document.visibilityState === 'hidden') return;
+        const settled = stepAndPaint(performance.now());
+        if (settled) {
+          clearLoop();
+        }
+      }, tickMs);
     };
 
-    // Paint immediately on mount/state change so the EQ is visible on frame 0 even under reduced motion
-    stepAndPaint(performance.now());
-    if (!reducedMotion) {
-      rafId = window.requestAnimationFrame(drawLoop);
+    // Paint immediately on mount/state change, then keep ticking on a steady interval
+    // so iPadOS Safari never freezes the EQ when Reduce Motion is enabled or rAF stalls.
+    const initiallySettled = stepAndPaint(performance.now());
+    if (!initiallySettled) {
+      startLoop();
     }
 
     const handleResumeVisibility = () => {
       if (document.visibilityState === 'visible') {
         lastTime = performance.now();
-        stepAndPaint(lastTime);
+        const settled = stepAndPaint(lastTime);
+        if (!settled) {
+          startLoop();
+        }
       }
     };
 
@@ -214,9 +240,7 @@ export const VfdSpectrum: React.FC<VfdSpectrumProps> = ({
     window.addEventListener('pageshow', handleResumeVisibility);
 
     return () => {
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-      }
+      clearLoop();
       document.removeEventListener('visibilitychange', handleResumeVisibility);
       window.removeEventListener('pageshow', handleResumeVisibility);
     };

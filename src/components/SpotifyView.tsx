@@ -20,6 +20,7 @@ import type {
   SpotifyOAuthStatus,
   SpotifyPlaylistPreset,
   SpotifyWebPlaylist,
+  UserPermissions,
 } from '../shared/types';
 import { borixApi } from '../lib/api';
 import { SchedulePowerBanner } from './SchedulePowerBanner';
@@ -43,6 +44,7 @@ interface SpotifyViewProps {
   onSimulateSpotify: (action: 'connect' | 'pause' | 'disconnect') => void;
   onReturnToRadio: () => void;
   onNotify: (message: string) => void;
+  permissions?: UserPermissions;
 }
 
 export const SpotifyView: React.FC<SpotifyViewProps> = ({
@@ -62,8 +64,10 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
   onSimulateSpotify,
   onReturnToRadio,
   onNotify,
+  permissions,
 }) => {
   const isLockedBySchedule = !isAdmin && scheduleStatus.powerOffLocked;
+  const spotifyBlocked = isLockedBySchedule || (!isAdmin && !(permissions?.spotify ?? true));
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [userPlaylists, setUserPlaylists] = useState<SpotifyWebPlaylist[]>([]);
   const [loadingPlaylists, setLoadingPlaylists] = useState(false);
@@ -315,7 +319,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
                       <button
                         type="button"
-                        disabled={playBusy || isLockedBySchedule}
+                        disabled={playBusy || spotifyBlocked}
                         onClick={() =>
                           void handlePlayPlaylist({
                             uri: preset.uri,
@@ -473,7 +477,7 @@ export const SpotifyView: React.FC<SpotifyViewProps> = ({
 
                           <button
                             type="button"
-                            disabled={playBusy || isLockedBySchedule}
+                            disabled={playBusy || spotifyBlocked}
                             onClick={() =>
                               void handlePlayPlaylist({
                                 uri: playlist.uri,

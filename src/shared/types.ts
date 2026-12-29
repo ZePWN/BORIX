@@ -109,6 +109,64 @@ export interface AlsaDevice {
 
 export type AuthRole = 'admin' | 'user' | 'pending_2fa' | null;
 
+export type UserRolePreset = 'listener' | 'guest' | 'household' | 'custom';
+
+export interface UserPermissions {
+  playback: boolean;
+  spotify: boolean;
+  volume: boolean;
+  schedules: boolean;
+}
+
+export const ROLE_PRESET_PERMISSIONS: Record<Exclude<UserRolePreset, 'custom'>, UserPermissions> = {
+  listener: { playback: true, spotify: true, volume: true, schedules: false },
+  guest: { playback: true, spotify: false, volume: true, schedules: false },
+  household: { playback: true, spotify: true, volume: true, schedules: true },
+};
+
+export const FULL_ADMIN_PERMISSIONS: UserPermissions = {
+  playback: true,
+  spotify: true,
+  volume: true,
+  schedules: true,
+};
+
+export const NO_PERMISSIONS: UserPermissions = {
+  playback: false,
+  spotify: false,
+  volume: false,
+  schedules: false,
+};
+
+export function inferRolePreset(perms: UserPermissions): UserRolePreset {
+  for (const [preset, target] of Object.entries(ROLE_PRESET_PERMISSIONS) as Array<
+    [Exclude<UserRolePreset, 'custom'>, UserPermissions]
+  >) {
+    if (
+      perms.playback === target.playback &&
+      perms.spotify === target.spotify &&
+      perms.volume === target.volume &&
+      perms.schedules === target.schedules
+    ) {
+      return preset;
+    }
+  }
+  return 'custom';
+}
+
+export function normalizeUserPermissions(raw: unknown): UserPermissions {
+  if (!raw || typeof raw !== 'object') {
+    return { ...ROLE_PRESET_PERMISSIONS.listener };
+  }
+  const obj = raw as Partial<Record<keyof UserPermissions, unknown>>;
+  return {
+    playback: typeof obj.playback === 'boolean' ? obj.playback : true,
+    spotify: typeof obj.spotify === 'boolean' ? obj.spotify : true,
+    volume: typeof obj.volume === 'boolean' ? obj.volume : true,
+    schedules: typeof obj.schedules === 'boolean' ? obj.schedules : false,
+  };
+}
+
 export type PinSessionMode = 'duration' | 'never';
 
 export interface PinSessionPolicy {
@@ -119,7 +177,10 @@ export interface PinSessionPolicy {
 export interface UserPinRecord {
   id: string;
   label: string;
+  role: UserRolePreset;
+  permissions: UserPermissions;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface TrustedDeviceRecord {
@@ -140,7 +201,10 @@ export interface AdminAuthStatus {
   envManaged: boolean;
   authenticated: boolean;
   role: AuthRole;
+  userId: string | null;
   userLabel: string | null;
+  userRole: UserRolePreset | null;
+  permissions: UserPermissions;
   requirePinForListeners: boolean;
   hasUserPins: boolean;
   hasAdminAccount: boolean;

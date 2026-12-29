@@ -30,6 +30,7 @@ import type {
   SpotifyReshuffleQuota,
   Station,
   StreamQuality,
+  UserPermissions,
 } from '../shared/types';
 import { VfdSpectrum } from './VfdSpectrum';
 import { VfdProgressBar } from './VfdProgressBar';
@@ -69,6 +70,7 @@ interface TunerViewProps {
   onToggleLockScreen: () => void;
   scheduleStatus: ScheduleStatus;
   onAdminTurnOnOverride: () => void;
+  permissions?: UserPermissions;
 }
 
 type CombinedRow =
@@ -103,8 +105,15 @@ export const TunerView: React.FC<TunerViewProps> = ({
   onToggleLockScreen,
   scheduleStatus,
   onAdminTurnOnOverride,
+  permissions,
 }) => {
   const isLockedBySchedule = !isAdmin && scheduleStatus.powerOffLocked;
+  const canPlayback = isAdmin || (permissions?.playback ?? true);
+  const canSpotify = isAdmin || (permissions?.spotify ?? true);
+  const canVolume = isAdmin || (permissions?.volume ?? true);
+  const playbackBlocked = isLockedBySchedule || !canPlayback;
+  const spotifyBlocked = isLockedBySchedule || !canSpotify;
+  const volumeBlocked = isLockedBySchedule || !canVolume;
   // Favorites is the default Stations view
   const [filterMode, setFilterMode] = useState<'favorites' | 'all'>('favorites');
   const [searchQuery, setSearchQuery] = useState('');
@@ -589,7 +598,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={() => onControl('prev')}
-              disabled={isLockedBySchedule || (!isSpotify && stations.length < 2)}
+              disabled={playbackBlocked || (!isSpotify && stations.length < 2)}
               aria-label={isSpotify ? 'Previous track' : 'Previous station'}
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
@@ -599,7 +608,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={handlePrimaryPlayToggle}
-              disabled={isLockedBySchedule || (stations.length === 0 && !isSpotify)}
+              disabled={playbackBlocked || (stations.length === 0 && !isSpotify)}
               className="h-11 px-6 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] font-semibold text-sm flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
@@ -609,7 +618,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={() => onControl('stop')}
-              disabled={isLockedBySchedule || state.status === 'stopped'}
+              disabled={playbackBlocked || state.status === 'stopped'}
               aria-label="Stop playback"
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
@@ -619,7 +628,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <button
               type="button"
               onClick={() => onControl('next')}
-              disabled={isLockedBySchedule || (!isSpotify && stations.length < 2)}
+              disabled={playbackBlocked || (!isSpotify && stations.length < 2)}
               aria-label={isSpotify ? 'Next track' : 'Next station'}
               className="w-11 h-11 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#171412] text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer"
             >
@@ -630,7 +639,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
             {isSpotify && (
               <button
                 type="button"
-                disabled={isLockedBySchedule}
+                disabled={spotifyBlocked}
                 onClick={() => onToggleShuffle(!shuffleEnabled)}
                 aria-pressed={shuffleEnabled}
                 aria-label={shuffleEnabled ? 'Turn shuffle off' : 'Turn shuffle on'}
@@ -674,7 +683,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
               >
                 <button
                   type="button"
-                  disabled={isLockedBySchedule}
+                  disabled={playbackBlocked}
                   onClick={() => onQualityChange('aac')}
                   className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
                     state.quality === 'aac'
@@ -686,7 +695,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={isLockedBySchedule}
+                  disabled={playbackBlocked}
                   onClick={() => onQualityChange('flac')}
                   className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
                     state.quality === 'flac'
@@ -820,7 +829,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
                     <button
                       key={`st-${station.id}`}
                       type="button"
-                      disabled={isLockedBySchedule}
+                      disabled={playbackBlocked}
                       onClick={() => onSelectStation(station.id)}
                       className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                         isSelected
@@ -922,7 +931,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
                   <button
                     key={`sp-${playlist.id}`}
                     type="button"
-                    disabled={isLaunching || isLockedBySchedule}
+                    disabled={isLaunching || spotifyBlocked}
                     onClick={() => void handleLaunchFavoritePlaylist(playlist)}
                     className={`w-full text-left py-3.5 px-3 -mx-3 rounded-lg flex items-center justify-between gap-4 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                       isSelected
@@ -1065,9 +1074,9 @@ export const TunerView: React.FC<TunerViewProps> = ({
             <>
               {/* Expanded Rotary Dial View */}
               <div
-                aria-disabled={isLockedBySchedule}
+                aria-disabled={volumeBlocked}
                 className={`py-6 flex items-center justify-center ${
-                  isLockedBySchedule ? 'pointer-events-none opacity-50' : ''
+                  volumeBlocked ? 'pointer-events-none opacity-50' : ''
                 }`}
               >
                 <RotaryVolumeKnob
@@ -1105,7 +1114,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    disabled={isLockedBySchedule}
+                    disabled={volumeBlocked}
                     onClick={onToggleMute}
                     aria-label={state.muted ? 'Unmute' : 'Mute'}
                     className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
@@ -1123,7 +1132,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
 
                   <input
                     type="range"
-                    disabled={isLockedBySchedule}
+                    disabled={volumeBlocked}
                     min={0}
                     max={settings.maxVolume}
                     value={state.muted ? 0 : clampedVol}
@@ -1158,7 +1167,7 @@ export const TunerView: React.FC<TunerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleReshuffleClick()}
-                      disabled={isLockedBySchedule || reshufflingQueue || reshuffleExhausted}
+                      disabled={spotifyBlocked || reshufflingQueue || reshuffleExhausted}
                       title={
                         reshuffleExhausted
                           ? `Reshuffles auto-renew in ${formatCountdown(remainingResetMs)}`

@@ -6,6 +6,11 @@ import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import express, { type Request, type Response } from 'express';
 import QRCode from 'qrcode';
+import {
+  inferRolePreset,
+  normalizeUserPermissions,
+  ROLE_PRESET_PERMISSIONS,
+} from './src/shared/types.ts';
 import type {
   AdminAuthStatus,
   AudioSettings,
@@ -15,6 +20,8 @@ import type {
   ScheduleDefaultOnSource,
   Station,
   StreamQuality,
+  UserPermissions,
+  UserRolePreset,
 } from './src/shared/types.ts';
 import { audioController } from './server/audioController.ts';
 import { scheduleEngine } from './server/scheduler.ts';
@@ -25,9 +32,11 @@ import {
   checkAuthRateLimit,
   clearAuthFailures,
   createListenerAuthMiddleware,
+  createPermissionMiddleware,
   createSession,
   extractSessionToken,
   getClientRateKey,
+  getEffectiveUserProfile,
   getEnvAdminPin,
   getValidSession,
   hashPin,
@@ -45,6 +54,7 @@ import {
   revokeSessionsForDevice,
   revokeSessionsForUser,
   timingSafeEqualText,
+  updateListenerSessionLabel,
   validateExternalHttpUrl,
   validateSpotifyBridgeRequest,
   verifyPinHash,
@@ -104,7 +114,12 @@ function resolveTrustedDevice(req: Request): StoredTrustedDevice | null {
 
 function getAuthStatus(
   req: Request,
-  overrideSession?: { role: 'admin' | 'user' | 'pending_2fa'; userLabel: string; expiresAt?: number | null } | null
+  overrideSession?: {
+    role: 'admin' | 'user' | 'pending_2fa';
+    userId?: string;
+    userLabel: string;
+    expiresAt?: number | null;
+  } | null
 ): AdminAuthStatus {
   const envPin = getEnvAdminPin();
   const storedHash = store.getAdminPinHash();
@@ -126,6 +141,7 @@ function getAuthStatus(
   const needsSetup = requiresAdminSetup || requiresTotpSetup;
   const userPins = store.getUserPins();
   const pinSessionPolicy = store.getPinSessionPolicy();
+  const { userRole, permissions } = getEffectiveUserProfile(session);
 
   return {
     needsSetup,
@@ -136,7 +152,10 @@ function getAuthStatus(
     envManaged: Boolean(envPin),
     authenticated: Boolean(session && session.role !== 'pending_2fa'),
     role: session ? session.role : null,
+    userId: session?.userId ?? null,
     userLabel: session ? session.userLabel : null,
+    userRole,
+    permissions,
     requirePinForListeners: true,
     hasUserPins: userPins.length > 0,
     hasAdminAccount,
@@ -179,8 +198,21 @@ function sanitizeActiveStationOnly(stations: Station[], activeStationId: string 
   ];
 }
 
+const isDeviceTrustedCheck = (req: Request) => Boolean(resolveTrustedDevice(req));
 const requireListenerAuth = createListenerAuthMiddleware({
-  isDeviceTrusted: (req) => Boolean(resolveTrustedDevice(req)),
+  isDeviceTrusted: isDeviceTrustedCheck,
+});
+const requirePlaybackPerm = createPermissionMiddleware('playback', {
+  isDeviceTrusted: isDeviceTrustedCheck,
+});
+const requireSpotifyPerm = createPermissionMiddleware('spotify', {
+  isDeviceTrusted: isDeviceTrustedCheck,
+});
+const requireVolumePerm = createPermissionMiddleware('volume', {
+  isDeviceTrusted: isDeviceTrustedCheck,
+});
+const requireSchedulesPerm = createPermissionMiddleware('schedules', {
+  isDeviceTrusted: isDeviceTrustedCheck,
 });
 
 function sanitizeText(value: unknown, maxLen: number): string {
@@ -322,7 +354,8 @@ async function startServer(): Promise<void> {
       soloist,
       spotifyOAuth,
       reshuffleQuota: store.getReshuffleQuotaSnapshot(),
-      schedules: auth.role === 'admin' ? store.getScheduleRules() : [],
+      schedules:
+        auth.role === 'admin' || auth.permissions.schedules ? store.getScheduleRules() : [],
       scheduleStatus: scheduleEngine.getStatus(),
     });
   });
@@ -368,18 +401,21 @@ async function startServer(): Promise<void> {
       sendEvent('spotifyOAuth', getSpotifyOAuthStatus());
       sendEvent('reshuffleQuota', store.getReshuffleQuotaSnapshot());
       sendEvent('scheduleStatus', scheduleEngine.getStatus());
-      if (auth.role === 'admin') {
+      if (auth.role === 'admin' || auth.permissions.schedules) {
         sendEvent('schedules', store.getScheduleRules());
       }
     }
 
     const unsubscribe = audioController.subscribe((eventName, payload) => {
-      if (eventName === 'deviceRevoked') {
-        sendEvent('deviceRevoked', payload);
+      if (eventName === 'deviceRevoked' || eventName === 'userRevoked' || eventName === 'authUpdated') {
+        sendEvent(eventName, payload);
         return;
       }
-      if (eventName === 'schedules' && auth.role !== 'admin') {
-        return;
+      if (eventName === 'schedules') {
+        const liveAuth = getAuthStatus(req);
+        if (liveAuth.role !== 'admin' && !liveAuth.permissions.schedules) {
+          return;
+        }
       }
       if (isReadOnlyViewer) {
         if (eventName === 'state') {
@@ -716,7 +752,7 @@ async function startServer(): Promise<void> {
   });
   scheduleEngine.start();
 
-  app.post('/api/playback/play', requireListenerAuth, async (req: Request, res: Response) => {
+  app.post('/api/playback/play', requirePlaybackPerm, async (req: Request, res: Response) => {
     if (!enforceScheduleUnlocked(req, res)) return;
     const stationId = sanitizeText(req.body?.stationId, 80);
     const qualityRaw = req.body?.quality;
@@ -736,7 +772,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/playback/control', requireListenerAuth, async (req: Request, res: Response) => {
+  app.post('/api/playback/control', requirePlaybackPerm, async (req: Request, res: Response) => {
     if (!enforceScheduleUnlocked(req, res)) return;
     const action = req.body?.action;
     if (
@@ -829,7 +865,7 @@ async function startServer(): Promise<void> {
     res.json({ state: next });
   });
 
-  app.post('/api/playback/volume', requireListenerAuth, (req: Request, res: Response) => {
+  app.post('/api/playback/volume', requireVolumePerm, (req: Request, res: Response) => {
     if (!enforceScheduleUnlocked(req, res)) return;
     const volume = typeof req.body?.volume === 'number' ? req.body.volume : undefined;
     const muted = typeof req.body?.muted === 'boolean' ? req.body.muted : undefined;
@@ -841,7 +877,7 @@ async function startServer(): Promise<void> {
     res.json({ state: next });
   });
 
-  app.post('/api/playback/quality', requireListenerAuth, (req: Request, res: Response) => {
+  app.post('/api/playback/quality', requirePlaybackPerm, (req: Request, res: Response) => {
     if (!enforceScheduleUnlocked(req, res)) return;
     const quality = req.body?.quality;
     if (quality !== 'aac' && quality !== 'flac') {
@@ -986,7 +1022,7 @@ async function startServer(): Promise<void> {
     res.json({ soloist: soloistClient.getStatus() });
   });
 
-  app.post('/api/spotify/playlists/play', requireListenerAuth, async (req: Request, res: Response) => {
+  app.post('/api/spotify/playlists/play', requireSpotifyPerm, async (req: Request, res: Response) => {
     if (!enforceScheduleUnlocked(req, res)) return;
     const spotifyConnected = hasConnectedSpotifyAccount();
     if (spotifyConnected && !isTrustedRequestOrigin(req)) {
@@ -1032,7 +1068,7 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
-  app.post('/api/spotify/shuffle', requireListenerAuth, async (req: Request, res: Response) => {
+  app.post('/api/spotify/shuffle', requireSpotifyPerm, async (req: Request, res: Response) => {
     if (!enforceScheduleUnlocked(req, res)) return;
     const spotifyConnected = hasConnectedSpotifyAccount();
     if (spotifyConnected && !isTrustedRequestOrigin(req)) {
@@ -1092,7 +1128,7 @@ async function startServer(): Promise<void> {
   };
   scheduleReshuffleRenewalTimer();
 
-  app.post('/api/spotify/reshuffle', requireListenerAuth, async (req: Request, res: Response) => {
+  app.post('/api/spotify/reshuffle', requireSpotifyPerm, async (req: Request, res: Response) => {
     if (!enforceScheduleUnlocked(req, res)) return;
     const spotifyConnected = hasConnectedSpotifyAccount();
     if (spotifyConnected && !isTrustedRequestOrigin(req)) {
@@ -1736,6 +1772,7 @@ async function startServer(): Promise<void> {
         token: session.token,
         auth: getAuthStatus(req, {
           role: 'user',
+          userId: matchedUser.id,
           userLabel: matchedUser.label,
           expiresAt: session.expiresAt,
         }),
@@ -2197,6 +2234,26 @@ async function startServer(): Promise<void> {
     });
   });
 
+  const parseIncomingRoleAndPermissions = (
+    body: unknown
+  ): { role: UserRolePreset; permissions: UserPermissions } => {
+    const obj = (body && typeof body === 'object' ? body : {}) as {
+      role?: unknown;
+      permissions?: unknown;
+    };
+    const rawRole = obj.role;
+    const validPreset =
+      rawRole === 'listener' || rawRole === 'guest' || rawRole === 'household' ? rawRole : null;
+    if (obj.permissions && typeof obj.permissions === 'object') {
+      const normalized = normalizeUserPermissions(obj.permissions);
+      return { role: inferRolePreset(normalized), permissions: normalized };
+    }
+    if (validPreset) {
+      return { role: validPreset, permissions: { ...ROLE_PRESET_PERMISSIONS[validPreset] } };
+    }
+    return { role: 'listener', permissions: { ...ROLE_PRESET_PERMISSIONS.listener } };
+  };
+
   app.post('/api/users', requireAdminAuth, (req: Request, res: Response) => {
     const label = sanitizeText(req.body?.label, 40);
     const pin = sanitizeText(req.body?.pin, 16);
@@ -2234,11 +2291,14 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const { role, permissions } = parseIncomingRoleAndPermissions(req.body);
     const wasEmpty = existingUsers.length === 0;
     const created = store.addUserPin(
       `usr-${crypto.randomBytes(5).toString('hex')}`,
       label,
-      hashPin(pin)
+      hashPin(pin),
+      role,
+      permissions
     );
 
     // Automatically enable listener PIN gate when the very first User PIN is created
@@ -2254,6 +2314,94 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.put('/api/users/:id', requireAdminAuth, (req: Request, res: Response) => {
+    const id = sanitizeText(req.params.id, 80);
+    const existing = store.getUserPinById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'User PIN not found.' });
+      return;
+    }
+
+    const rawLabel = req.body?.label !== undefined ? sanitizeText(req.body.label, 40) : existing.label;
+    if (!rawLabel) {
+      res.status(400).json({ error: 'Please enter a name for this User PIN.' });
+      return;
+    }
+
+    const rawPin = typeof req.body?.pin === 'string' ? sanitizeText(req.body.pin, 16) : '';
+    const changingPin = rawPin.length > 0;
+    let nextPinHash: string | undefined;
+
+    if (changingPin) {
+      if (!isValidPinFormat(rawPin)) {
+        res.status(400).json({ error: 'New PIN must be 4 to 8 numeric digits.' });
+        return;
+      }
+
+      const envPin = getEnvAdminPin();
+      const adminHash = store.getAdminPinHash();
+      const matchesAdmin = envPin
+        ? timingSafeEqualText(rawPin, envPin)
+        : Boolean(adminHash && verifyPinHash(rawPin, adminHash));
+
+      if (matchesAdmin) {
+        res.status(409).json({
+          error: 'User PIN cannot match the Admin PIN. Choose a separate PIN for listeners.',
+        });
+        return;
+      }
+
+      const collidesWithOther = store
+        .getUserPinsWithHashes()
+        .some((u) => u.id !== id && verifyPinHash(rawPin, u.pinHash));
+      if (collidesWithOther) {
+        res.status(409).json({
+          error: 'That PIN is already assigned to another listener profile.',
+        });
+        return;
+      }
+      nextPinHash = hashPin(rawPin);
+    }
+
+    const hasRoleOrPermUpdate =
+      req.body?.role !== undefined || (req.body?.permissions && typeof req.body.permissions === 'object');
+    const resolved = hasRoleOrPermUpdate
+      ? parseIncomingRoleAndPermissions({
+          role: req.body?.role,
+          permissions: req.body?.permissions,
+        })
+      : { role: existing.role, permissions: existing.permissions };
+
+    const updated = store.updateUserPin(id, {
+      label: rawLabel,
+      role: resolved.role,
+      permissions: resolved.permissions,
+      ...(nextPinHash ? { pinHash: nextPinHash } : {}),
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'User PIN not found.' });
+      return;
+    }
+
+    if (changingPin) {
+      // Changing a PIN immediately signs out all devices using that PIN
+      revokeSessionsForUser(id);
+      audioController.broadcast('userRevoked', { userId: id, reason: 'pin_changed' });
+    } else {
+      if (rawLabel !== existing.label) {
+        updateListenerSessionLabel(id, rawLabel);
+      }
+      audioController.broadcast('authUpdated', { userId: id, user: updated });
+    }
+
+    res.json({
+      user: updated,
+      users: store.getUserPins(),
+      signedOutSessions: changingPin,
+      requirePinForListeners: store.getRequirePinForListeners(),
+    });
+  });
+
   app.delete('/api/users/:id', requireAdminAuth, (req: Request, res: Response) => {
     const id = sanitizeText(req.params.id, 80);
     const deleted = store.deleteUserPin(id);
@@ -2262,6 +2410,7 @@ async function startServer(): Promise<void> {
       return;
     }
     revokeSessionsForUser(id);
+    audioController.broadcast('userRevoked', { userId: id, reason: 'revoked' });
     const users = store.getUserPins();
     res.json({
       ok: true,
@@ -2634,12 +2783,40 @@ async function startServer(): Promise<void> {
   const isValidScheduleTime = (raw: unknown): raw is string =>
     typeof raw === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.trim());
 
-  app.get('/api/schedules', requireAdminAuth, (_req: Request, res: Response) => {
+  app.get('/api/schedules', requireSchedulesPerm, (req: Request, res: Response) => {
+    const caller = getValidSession(extractSessionToken(req));
+    const fullConfig = store.getScheduleConfig();
     res.json({
       rules: store.getScheduleRules(),
-      config: store.getScheduleConfig(),
+      config:
+        caller?.role === 'admin'
+          ? fullConfig
+          : {
+              timezone: fullConfig.timezone,
+              defaultOnSource: { type: 'none' },
+              powerOffLocked: fullConfig.powerOffLocked,
+              lockedRuleName: fullConfig.lockedRuleName,
+              lockedAt: fullConfig.lockedAt,
+            },
       status: scheduleEngine.getStatus(),
     });
+  });
+
+  app.patch('/api/schedules/:id/toggle', requireSchedulesPerm, (req: Request, res: Response) => {
+    const id = sanitizeText(req.params.id, 80);
+    const existing = store.getScheduleRuleById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Schedule rule not found.' });
+      return;
+    }
+    const nextEnabled =
+      typeof req.body?.enabled === 'boolean' ? req.body.enabled : !existing.enabled;
+    const updated = store.updateScheduleRule(id, { enabled: nextEnabled });
+    const rules = store.getScheduleRules();
+    const status = scheduleEngine.getStatus();
+    scheduleEngine.broadcastSchedules();
+    scheduleEngine.broadcastStatus();
+    res.json({ rule: updated, rules, status });
   });
 
   app.put('/api/schedules/config', requireAdminAuth, (req: Request, res: Response) => {
@@ -2697,19 +2874,21 @@ async function startServer(): Promise<void> {
     res.json({ config, status });
   });
 
-  app.post('/api/schedules/power', requireAdminAuth, async (req: Request, res: Response) => {
+  app.post('/api/schedules/power', requireSchedulesPerm, async (req: Request, res: Response) => {
+    const caller = getValidSession(extractSessionToken(req));
+    const actorLabel = caller?.role === 'admin' ? 'Admin Override' : caller?.userLabel || 'Listener';
     const action = req.body?.action;
     if (action === 'turn_on') {
       const playDefault = Boolean(req.body?.playDefaultSource);
       await scheduleEngine.turnOnAndUnlock({
-        label: 'Admin Override',
+        label: actorLabel,
         playDefaultSource: playDefault,
       });
       res.json({ ok: true, status: scheduleEngine.getStatus(), state: audioController.getState() });
       return;
     }
     if (action === 'turn_off') {
-      await scheduleEngine.startFadeOutAndLockOff('Manual Admin Shutoff');
+      await scheduleEngine.startFadeOutAndLockOff(`Shutoff by ${actorLabel}`);
       res.json({ ok: true, status: scheduleEngine.getStatus(), state: audioController.getState() });
       return;
     }

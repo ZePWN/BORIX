@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  inferRolePreset,
+  normalizeUserPermissions,
+  ROLE_PRESET_PERMISSIONS,
+} from '../src/shared/types.ts';
 import type {
   AudioSettings,
   PinSessionPolicy,
@@ -10,11 +15,26 @@ import type {
   SpotifyReshuffleQuota,
   Station,
   TrustedDeviceRecord,
+  UserPermissions,
   UserPinRecord,
+  UserRolePreset,
 } from '../src/shared/types.ts';
 
 export interface StoredUserPin extends UserPinRecord {
   pinHash: string;
+}
+
+function toPublicUserPin(u: StoredUserPin): UserPinRecord {
+  const permissions = normalizeUserPermissions(u.permissions);
+  const role = inferRolePreset(permissions);
+  return {
+    id: u.id,
+    label: u.label,
+    role,
+    permissions,
+    createdAt: u.createdAt,
+    ...(u.updatedAt ? { updatedAt: u.updatedAt } : {}),
+  };
 }
 
 export interface StoredAdminAccount {
@@ -337,13 +357,22 @@ class BorixStore {
               )
             : [],
           userPins: Array.isArray(parsed.userPins)
-            ? parsed.userPins.filter(
-                (u): u is StoredUserPin =>
-                  Boolean(u) &&
-                  typeof u.id === 'string' &&
-                  typeof u.label === 'string' &&
-                  typeof u.pinHash === 'string'
-              )
+            ? parsed.userPins
+                .filter(
+                  (u): u is StoredUserPin =>
+                    Boolean(u) &&
+                    typeof u.id === 'string' &&
+                    typeof u.label === 'string' &&
+                    typeof u.pinHash === 'string'
+                )
+                .map((u) => {
+                  const permissions = normalizeUserPermissions(u.permissions);
+                  return {
+                    ...u,
+                    permissions,
+                    role: inferRolePreset(permissions),
+                  };
+                })
             : [],
           trustedDevices: Array.isArray(parsed.trustedDevices)
             ? parsed.trustedDevices.filter(
@@ -792,30 +821,100 @@ class BorixStore {
 
   // Listener User PINs
   public getUserPins(): UserPinRecord[] {
-    return this.config.userPins.map(({ id, label, createdAt }) => ({
-      id,
-      label,
-      createdAt,
-    }));
+    return this.config.userPins.map(toPublicUserPin);
+  }
+
+  public getUserPinById(id: string): UserPinRecord | null {
+    const match = this.config.userPins.find((u) => u.id === id);
+    return match ? toPublicUserPin(match) : null;
   }
 
   public getUserPinsWithHashes(): StoredUserPin[] {
-    return this.config.userPins.map((u) => ({ ...u }));
+    return this.config.userPins.map((u) => {
+      const permissions = normalizeUserPermissions(u.permissions);
+      return {
+        ...u,
+        permissions,
+        role: inferRolePreset(permissions),
+      };
+    });
   }
 
-  public addUserPin(id: string, label: string, pinHash: string): UserPinRecord {
+  public addUserPin(
+    id: string,
+    label: string,
+    pinHash: string,
+    role?: UserRolePreset,
+    permissions?: UserPermissions
+  ): UserPinRecord {
+    const normalizedPerms = permissions
+      ? normalizeUserPermissions(permissions)
+      : role && role !== 'custom'
+        ? { ...ROLE_PRESET_PERMISSIONS[role] }
+        : { ...ROLE_PRESET_PERMISSIONS.listener };
+    const resolvedRole = inferRolePreset(normalizedPerms);
+    const now = new Date().toISOString();
     const entry: StoredUserPin = {
       id,
       label,
       pinHash,
-      createdAt: new Date().toISOString(),
+      role: resolvedRole,
+      permissions: normalizedPerms,
+      createdAt: now,
+      updatedAt: now,
     };
     this.config = {
       ...this.config,
       userPins: [...this.config.userPins, entry],
     };
     this.saveConfig(this.config);
-    return { id: entry.id, label: entry.label, createdAt: entry.createdAt };
+    return toPublicUserPin(entry);
+  }
+
+  public updateUserPin(
+    id: string,
+    patch: {
+      label?: string;
+      role?: UserRolePreset;
+      permissions?: UserPermissions;
+      pinHash?: string;
+    }
+  ): UserPinRecord | null {
+    const idx = this.config.userPins.findIndex((u) => u.id === id);
+    if (idx === -1) return null;
+    const current = this.config.userPins[idx];
+    const nextPermissions = patch.permissions
+      ? normalizeUserPermissions(patch.permissions)
+      : patch.role && patch.role !== 'custom'
+        ? { ...ROLE_PRESET_PERMISSIONS[patch.role] }
+        : normalizeUserPermissions(current.permissions);
+    const nextRole = inferRolePreset(nextPermissions);
+    const nextLabel = patch.label !== undefined ? patch.label : current.label;
+    const updated: StoredUserPin = {
+      ...current,
+      label: nextLabel,
+      role: nextRole,
+      permissions: nextPermissions,
+      pinHash: patch.pinHash !== undefined ? patch.pinHash : current.pinHash,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextList = [...this.config.userPins];
+    nextList[idx] = updated;
+
+    // Keep persisted listener sessions in sync when a user is renamed
+    const existingSessions = this.config.listenerSessions ?? [];
+    const nextSessions =
+      nextLabel !== current.label
+        ? existingSessions.map((s) => (s.userId === id ? { ...s, userLabel: nextLabel } : s))
+        : existingSessions;
+
+    this.config = {
+      ...this.config,
+      userPins: nextList,
+      listenerSessions: nextSessions,
+    };
+    this.saveConfig(this.config);
+    return toPublicUserPin(updated);
   }
 
   public deleteUserPin(id: string): boolean {

@@ -16,7 +16,6 @@ import {
   Sliders,
   Star,
   Trash2,
-  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -31,10 +30,10 @@ import type {
   SpotifyPlaylistPreset,
   Station,
   StreamQuality,
-  UserPinRecord,
 } from '../shared/types';
 import { borixApi } from '../lib/api';
 import { SecurityDevicesPanel } from './SecurityDevicesPanel';
+import { UserPinsPanel } from './UserPinsPanel';
 import { SchedulesTab } from './SchedulesTab';
 
 interface BackOfficeViewProps {
@@ -150,13 +149,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   const [confirmNewPin, setConfirmNewPin] = useState('');
   const [pinChangeError, setPinChangeError] = useState<string | null>(null);
   const [pinChangeBusy, setPinChangeBusy] = useState(false);
-
-  // User PINs (hide Back-Office)
-  const [userPins, setUserPins] = useState<UserPinRecord[]>([]);
-  const [newUserLabel, setNewUserLabel] = useState('');
-  const [newUserPin, setNewUserPin] = useState('');
-  const [userPinError, setUserPinError] = useState<string | null>(null);
-  const [userPinBusy, setUserPinBusy] = useState(false);
 
   // Curated Spotify Soloist Playlist Presets
   const [presetName, setPresetName] = useState('');
@@ -279,23 +271,11 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     }
   };
 
-  const loadUserPins = async (token: string) => {
-    try {
-      const res = await borixApi.listUserPins(token);
-      setUserPins(res.users);
-    } catch {
-      // Ignore transient fetch error
-    }
-  };
-
   const isAdminUnlocked = auth.authenticated && auth.role === 'admin' && Boolean(adminToken);
 
   useEffect(() => {
     if (isAdminUnlocked && adminToken && activeTab === 'hardware') {
       void loadDevices(adminToken);
-    }
-    if (isAdminUnlocked && adminToken && activeTab === 'security') {
-      void loadUserPins(adminToken);
     }
   }, [isAdminUnlocked, adminToken, activeTab]);
 
@@ -544,54 +524,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       setPinChangeError(err instanceof Error ? err.message : 'Could not update PIN.');
     } finally {
       setPinChangeBusy(false);
-    }
-  };
-
-  const handleCreateUserPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!adminToken) return;
-    setUserPinError(null);
-    if (!newUserLabel.trim()) {
-      setUserPinError('Enter a name for this User PIN (e.g. Family or Living Room).');
-      return;
-    }
-    if (!/^[0-9]{4,8}$/.test(newUserPin.trim())) {
-      setUserPinError('User PIN must be 4 to 8 numeric digits.');
-      return;
-    }
-    setUserPinBusy(true);
-    try {
-      const res = await borixApi.createUserPin(newUserLabel.trim(), newUserPin.trim(), adminToken);
-      setUserPins(res.users);
-      onAuthPolicyChanged({
-        requirePinForListeners: true,
-        hasUserPins: res.users.length > 0,
-      });
-      setNewUserLabel('');
-      setNewUserPin('');
-      onNotify(`Added User PIN for ${res.user.label}. Back-Office is hidden for this PIN.`);
-    } catch (err) {
-      setUserPinError(err instanceof Error ? err.message : 'Could not add User PIN.');
-    } finally {
-      setUserPinBusy(false);
-    }
-  };
-
-  const handleDeleteUserPin = async (user: UserPinRecord) => {
-    if (!adminToken) return;
-    setUserPinBusy(true);
-    try {
-      const res = await borixApi.deleteUserPin(user.id, adminToken);
-      setUserPins(res.users);
-      onAuthPolicyChanged({
-        requirePinForListeners: true,
-        hasUserPins: res.users.length > 0,
-      });
-      onNotify(`Revoked User PIN for ${user.label}.`);
-    } catch (err) {
-      setUserPinError(err instanceof Error ? err.message : 'Could not revoke User PIN.');
-    } finally {
-      setUserPinBusy(false);
     }
   };
 
@@ -1794,120 +1726,11 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           />
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left 7 Columns: Listener User PINs (Hide Back-Office) */}
-          <section className="lg:col-span-7 rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-5">
-            <div className="flex items-start justify-between gap-3 pb-4 border-b border-[#EAE4D8] dark:border-[#2A2520]">
-              <div className="flex items-center gap-2.5">
-                <Users className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0" />
-                <div>
-                  <h2 className="font-display text-lg font-bold text-[#1C1917] dark:text-[#F5F1EA]">
-                    User PINs (Hide Back-Office)
-                  </h2>
-                  <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
-                    Signing in with a User PIN opens Tuner and Spotify Connect while hiding Back-Office completely.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Always-Enforced Read-Only Viewer Policy Notice */}
-            <div className="flex items-start gap-3 p-4 rounded-lg border border-[#E6DFD3] dark:border-[#2C2722] bg-[#F7F4EE]/60 dark:bg-[#141210]">
-              <Lock className="w-4 h-4 mt-0.5 text-amber-700 dark:text-amber-400 shrink-0" />
-              <div>
-                <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1EA]">
-                  Signed-out viewers are always read-only
-                </p>
-                <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5 leading-relaxed">
-                  Visitors who have not signed in can only view Live Now Playing (track info, VFD equalizer, and current volume level). Listener PINs unlock playback controls only on authorized devices, while Admin access requires username, password, and 2FA.
-                </p>
-              </div>
-            </div>
-
-            {/* Create User PIN Form */}
-            <form onSubmit={handleCreateUserPin} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                <div className="sm:col-span-6">
-                  <label className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1">
-                    Listener Label
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={40}
-                    value={newUserLabel}
-                    onChange={(e) => setNewUserLabel(e.target.value)}
-                    placeholder="e.g. Family, Living Room, Guest"
-                    className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] text-sm text-[#1C1917] dark:text-[#F5F1EA] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
-                  />
-                </div>
-                <div className="sm:col-span-3">
-                  <label className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1">
-                    PIN (4–8 digits)
-                  </label>
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={8}
-                    value={newUserPin}
-                    onChange={(e) => setNewUserPin(e.target.value.replace(/[^0-9]/g, ''))}
-                    placeholder="••••"
-                    className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] font-mono tracking-[0.25em] text-sm text-[#1C1917] dark:text-[#F5F1EA] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
-                  />
-                </div>
-                <div className="sm:col-span-3 flex items-end">
-                  <button
-                    type="submit"
-                    disabled={userPinBusy}
-                    className="w-full h-10 px-4 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add PIN</span>
-                  </button>
-                </div>
-              </div>
-
-              {userPinError && (
-                <p className="text-xs font-medium text-red-700 dark:text-red-400">
-                  {userPinError}
-                </p>
-              )}
-            </form>
-
-            {/* Configured User PINs List */}
-            <div className="pt-2 border-t border-[#EAE4D8] dark:border-[#2A2520]">
-              {userPins.length === 0 ? (
-                <p className="py-6 text-center text-xs text-[#6B6257] dark:text-[#A1978A]">
-                  No User PINs created yet. Add one above so listeners can tune stations without seeing Back-Office.
-                </p>
-              ) : (
-                <div className="divide-y divide-[#EAE4D8] dark:divide-[#28231E]">
-                  {userPins.map((user) => (
-                    <div
-                      key={user.id}
-                      className="py-3 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1EA] truncate">
-                          {user.label}
-                        </p>
-                        <p className="text-xs text-[#6B6257] dark:text-[#9A9083] mt-0.5">
-                          Listener access only · Back-Office hidden
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteUserPin(user)}
-                        disabled={userPinBusy}
-                        className="px-3 py-1.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] text-xs font-medium text-[#6B6257] dark:text-[#A89F92] hover:text-red-600 dark:hover:text-red-400 hover:border-red-500/40 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Revoke</span>
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </section>
+          <UserPinsPanel
+            adminToken={adminToken}
+            onAuthPolicyChanged={onAuthPolicyChanged}
+            onNotify={onNotify}
+          />
 
           {/* Right 5 Columns: Admin PIN Rotation */}
           <section className="lg:col-span-5 rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-5">
