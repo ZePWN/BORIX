@@ -117,6 +117,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.release_tag }}
+          provenance: false
+          sbom: false
           cache-from: type=gha,scope=borix
           cache-to: type=gha,mode=max,scope=borix
 
@@ -137,6 +139,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.release_tag }}
+          provenance: false
+          sbom: false
           cache-from: type=gha,scope=borix-soloist
           cache-to: type=gha,mode=max,scope=borix-soloist
 
@@ -150,6 +154,11 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
 
+          HAS_SAVE_PLATFORM="false"
+          if docker save --help 2>&1 | grep -q -- '--platform'; then
+            HAS_SAVE_PLATFORM="true"
+          fi
+
           export_arch() {
             local remote_img="$1"
             local local_repo="$2"
@@ -157,22 +166,72 @@ jobs:
             local platform="$4"
             local out_file="release-assets/${local_repo}-${arch_name}.tar.gz"
             local local_tag="${local_repo}:${RELEASE_TAG}"
+            local want_os="${platform%%/*}"
+            local rest="${platform#*/}"
+            local want_arch="${rest%%/*}"
+            local want_variant=""
+            if [[ "${rest}" == */* ]]; then
+              want_variant="${rest#*/}"
+            fi
 
-            # Clean any prior platform copy so docker pull always fetches the requested arch
-            docker image rm -f "${local_tag}" "${remote_img}:${RELEASE_TAG}" >/dev/null 2>&1 || true
+            echo "==> Resolving digest for ${out_file} (${platform})..."
+            local digest
+            digest="$(
+              docker buildx imagetools inspect --raw "${remote_img}:${RELEASE_TAG}" | jq -r \
+                --arg os "${want_os}" \
+                --arg arch "${want_arch}" \
+                --arg variant "${want_variant}" '
+                if .manifests then
+                  [
+                    .manifests[]
+                    | select(
+                        (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest"
+                        and .platform.os == $os
+                        and .platform.architecture == $arch
+                        and (
+                          if $variant != "" then
+                            (.platform.variant // "") == $variant
+                          elif $arch == "arm64" then
+                            ((.platform.variant // "") == "" or .platform.variant == "v8")
+                          else
+                            true
+                          end
+                        )
+                      )
+                    | .digest
+                  ][0] // empty
+                else
+                  empty
+                end
+              '
+            )"
 
-            echo "==> Exporting ${out_file} (${platform})..."
-            docker pull --platform "${platform}" "${remote_img}:${RELEASE_TAG}"
-            docker tag "${remote_img}:${RELEASE_TAG}" "${local_tag}"
+            if [ -z "${digest}" ]; then
+              echo "ERROR: Could not resolve manifest digest for ${remote_img}:${RELEASE_TAG} (${platform})" >&2
+              exit 1
+            fi
+
+            local digest_ref="${remote_img}@${digest}"
+
+            # Clean any prior copy so docker pull always fetches the requested single-arch manifest
+            docker image rm -f "${local_tag}" "${remote_img}:${RELEASE_TAG}" "${digest_ref}" >/dev/null 2>&1 || true
+
+            echo "==> Pulling ${digest_ref} (${platform})..."
+            docker pull --platform "${platform}" "${digest_ref}"
+            docker tag "${digest_ref}" "${local_tag}"
 
             local actual_arch
             actual_arch="$(docker image inspect --format '{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}' "${local_tag}")"
             echo "    Verified image arch: ${actual_arch}"
 
-            docker save "${local_tag}" | gzip -6 > "${out_file}"
+            if [ "${HAS_SAVE_PLATFORM}" = "true" ]; then
+              docker save --platform "${platform}" "${local_tag}" | gzip -6 > "${out_file}"
+            else
+              docker save "${local_tag}" | gzip -6 > "${out_file}"
+            fi
             ls -lh "${out_file}"
 
-            docker image rm -f "${local_tag}" "${remote_img}:${RELEASE_TAG}" >/dev/null 2>&1 || true
+            docker image rm -f "${local_tag}" "${remote_img}:${RELEASE_TAG}" "${digest_ref}" >/dev/null 2>&1 || true
           }
 
           for pair in "arm64:linux/arm64" "armv7:linux/arm/v7" "amd64:linux/amd64"; do
