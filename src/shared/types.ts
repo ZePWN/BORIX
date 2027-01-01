@@ -336,11 +336,57 @@ export interface ScheduleStatus {
   lastExecutedLabel: string | null;
 }
 
+export type KioskStyle = 'faceplate' | 'kenburns' | 'large_art' | 'vinyl';
+
+export interface KioskConfig {
+  style: KioskStyle;
+  showTopBar: boolean;
+  showEq: boolean;
+  showStationUrl: boolean;
+}
+
+export const DEFAULT_KIOSK_CONFIG: KioskConfig = {
+  style: 'faceplate',
+  showTopBar: true,
+  showEq: true,
+  showStationUrl: false,
+};
+
+const VALID_KIOSK_STYLES: ReadonlySet<KioskStyle> = new Set([
+  'faceplate',
+  'kenburns',
+  'large_art',
+  'vinyl',
+]);
+
+export function normalizeKioskConfig(raw: unknown): KioskConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_KIOSK_CONFIG };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawStyle = obj.style;
+  const style: KioskStyle =
+    typeof rawStyle === 'string' && VALID_KIOSK_STYLES.has(rawStyle as KioskStyle)
+      ? (rawStyle as KioskStyle)
+      : DEFAULT_KIOSK_CONFIG.style;
+  return {
+    style,
+    showTopBar:
+      typeof obj.showTopBar === 'boolean' ? obj.showTopBar : DEFAULT_KIOSK_CONFIG.showTopBar,
+    showEq: typeof obj.showEq === 'boolean' ? obj.showEq : DEFAULT_KIOSK_CONFIG.showEq,
+    showStationUrl:
+      typeof obj.showStationUrl === 'boolean'
+        ? obj.showStationUrl
+        : DEFAULT_KIOSK_CONFIG.showStationUrl,
+  };
+}
+
 export interface BorixBootstrapPayload {
   state: PlaybackState;
   stations: Station[];
   spotifyPlaylists: SpotifyPlaylistPreset[];
   settings: AudioSettings;
+  kioskConfig?: KioskConfig;
   auth: AdminAuthStatus;
   soloist: SoloistStatus;
   spotifyOAuth: SpotifyOAuthStatus;

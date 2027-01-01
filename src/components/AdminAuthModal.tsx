@@ -33,7 +33,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
 
   // Setup / Login form state
   const [legacyPin, setLegacyPin] = useState('');
-  const [username, setUsername] = useState(auth.adminUsername || 'admin');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
@@ -71,7 +71,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
     setCompletedResult(null);
     setQrDataUrl(null);
     setManualSecret(null);
-    if (auth.adminUsername) setUsername(auth.adminUsername);
+    setUsername('');
     const nextPending = initialPendingToken;
     setPendingToken(nextPending);
     if (nextPending || auth.pending2faSetup) {
@@ -81,7 +81,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
     } else {
       setStep('login');
     }
-  }, [open, auth.requiresAdminSetup, auth.pending2faSetup, auth.adminUsername, initialPendingToken]);
+  }, [open, auth.requiresAdminSetup, auth.pending2faSetup, initialPendingToken]);
 
   // Auto-load QR code when entering mandatory 2FA setup step
   useEffect(() => {
@@ -312,7 +312,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
                 autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin"
+                placeholder="Choose a username"
                 className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] text-sm text-[#1C1917] dark:text-[#F5F1EA] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
               />
             </div>
@@ -383,7 +383,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
                 autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin"
+                placeholder="Enter username"
                 className="w-full h-10 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] text-sm text-[#1C1917] dark:text-[#F5F1EA] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
               />
             </div>

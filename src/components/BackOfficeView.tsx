@@ -23,6 +23,7 @@ import type {
   AlsaDevice,
   AudioDriverMode,
   AudioSettings,
+  KioskConfig,
   OutputMode,
   ScheduleRule,
   ScheduleStatus,
@@ -35,6 +36,7 @@ import { borixApi } from '../lib/api';
 import { SecurityDevicesPanel } from './SecurityDevicesPanel';
 import { UserPinsPanel } from './UserPinsPanel';
 import { SchedulesTab } from './SchedulesTab';
+import { KioskSettingsTab } from './KioskSettingsTab';
 
 interface BackOfficeViewProps {
   auth: AdminAuthStatus;
@@ -43,7 +45,8 @@ interface BackOfficeViewProps {
   spotifyPlaylists: SpotifyPlaylistPreset[];
   spotifyOAuth: SpotifyOAuthStatus;
   settings: AudioSettings;
-  initialTab?: 'stations' | 'spotify' | 'schedules' | 'hardware' | 'security';
+  kioskConfig: KioskConfig;
+  initialTab?: 'stations' | 'spotify' | 'schedules' | 'hardware' | 'kiosk' | 'security';
   onAuthenticated: (token: string, nextAuth: AdminAuthStatus) => void;
   onAuthPolicyChanged: (patch: Partial<AdminAuthStatus>) => void;
   onLoggedOut: (nextAuth: AdminAuthStatus) => void;
@@ -51,6 +54,7 @@ interface BackOfficeViewProps {
   onSpotifyPlaylistsUpdated: (playlists: SpotifyPlaylistPreset[]) => void;
   onSpotifyOAuthChanged: (next: SpotifyOAuthStatus) => void;
   onSettingsUpdated: (settings: AudioSettings) => void;
+  onKioskConfigUpdated: (config: KioskConfig) => void;
   schedules: ScheduleRule[];
   scheduleStatus: ScheduleStatus;
   onSchedulesUpdated: (rules: ScheduleRule[]) => void;
@@ -94,6 +98,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   spotifyPlaylists,
   spotifyOAuth,
   settings,
+  kioskConfig,
   initialTab,
   onAuthenticated,
   onAuthPolicyChanged,
@@ -102,6 +107,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   onSpotifyPlaylistsUpdated,
   onSpotifyOAuthChanged,
   onSettingsUpdated,
+  onKioskConfigUpdated,
   schedules,
   scheduleStatus,
   onSchedulesUpdated,
@@ -112,7 +118,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'stations' | 'spotify' | 'schedules' | 'hardware' | 'security'
+    'stations' | 'spotify' | 'schedules' | 'hardware' | 'kiosk' | 'security'
   >(initialTab || 'stations');
 
   useEffect(() => {
@@ -689,7 +695,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-[#EFEAE0] dark:bg-[#1C1916] border border-[#DFD8CA] dark:border-[#2E2924]">
+          <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#EFEAE0] dark:bg-[#1C1916] border border-[#DFD8CA] dark:border-[#2E2924]">
             <button
               type="button"
               onClick={() => setActiveTab('stations')}
@@ -733,6 +739,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               }`}
             >
               Audio Hardware
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('kiosk')}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                activeTab === 'kiosk'
+                  ? 'bg-white dark:bg-[#2A251F] text-[#1C1917] dark:text-[#F5F1EA] shadow-xs'
+                  : 'text-[#665E53] dark:text-[#9E9487] hover:text-[#1C1917] dark:hover:text-[#F5F1EA]'
+              }`}
+            >
+              Kiosk Mode
             </button>
             <button
               type="button"
@@ -1837,6 +1854,14 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           </section>
           </div>
         </div>
+      )}
+      {activeTab === 'kiosk' && (
+        <KioskSettingsTab
+          config={kioskConfig}
+          adminToken={adminToken}
+          onConfigUpdated={onKioskConfigUpdated}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

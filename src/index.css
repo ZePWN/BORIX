@@ -36,9 +36,57 @@
     inset 0 -1px 0 rgba(255, 255, 255, 0.85);
 }
 
+@keyframes borix-kenburns {
+  0% {
+    transform: scale(1.04) translate3d(-1.5%, -1%, 0);
+  }
+  50% {
+    transform: scale(1.16) translate3d(1.8%, 1.4%, 0);
+  }
+  100% {
+    transform: scale(1.04) translate3d(-1.5%, -1%, 0);
+  }
+}
+
+@keyframes borix-vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.borix-kenburns {
+  animation: borix-kenburns 34s ease-in-out infinite;
+  will-change: transform;
+}
+
+.borix-vinyl-spin {
+  animation: borix-vinyl-spin 14s linear infinite;
+  will-change: transform;
+}
+
+.borix-vinyl-paused {
+  animation-play-state: paused;
+}
+
+.borix-vinyl-disc {
+  background:
+    radial-gradient(circle at center, transparent 0 28%, rgba(255, 255, 255, 0.04) 28.5%, transparent 29%, transparent 38%, rgba(255, 255, 255, 0.04) 38.5%, transparent 39%, transparent 48%, rgba(255, 255, 255, 0.035) 48.5%, transparent 49%),
+    repeating-radial-gradient(circle at center, #0e0d0c 0px, #0e0d0c 2px, #171513 3px, #0b0a09 4px);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+  }
+  .borix-kenburns {
+    animation: none !important;
+    transform: scale(1.05);
+  }
+  .borix-vinyl-spin {
+    animation: none !important;
   }
 }

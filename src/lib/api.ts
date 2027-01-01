@@ -4,6 +4,7 @@ import type {
   AudioDriverMode,
   AudioSettings,
   BorixBootstrapPayload,
+  KioskConfig,
   PinSessionPolicy,
   PlaybackState,
   ScheduleActionType,
@@ -78,6 +79,7 @@ export interface BorixEventHandlers {
   onStations: (stations: Station[]) => void;
   onSpotifyPlaylists: (playlists: SpotifyPlaylistPreset[]) => void;
   onSettings: (settings: AudioSettings) => void;
+  onKioskConfig?: (config: KioskConfig) => void;
   onSoloist: (soloist: SoloistStatus) => void;
   onSpotifyOAuth?: (status: SpotifyOAuthStatus) => void;
   onReshuffleQuota?: (quota: SpotifyReshuffleQuota) => void;
@@ -159,6 +161,8 @@ export function subscribeBorixEvents(
               handlers.onSpotifyPlaylists(JSON.parse(rawData) as SpotifyPlaylistPreset[]);
             } else if (eventName === 'settings') {
               handlers.onSettings(JSON.parse(rawData) as AudioSettings);
+            } else if (eventName === 'kioskConfig') {
+              handlers.onKioskConfig?.(JSON.parse(rawData) as KioskConfig);
             } else if (eventName === 'soloist') {
               handlers.onSoloist(JSON.parse(rawData) as SoloistStatus);
             } else if (eventName === 'spotifyOAuth') {
@@ -909,6 +913,20 @@ export const borixApi = {
         body: JSON.stringify({ action, playDefaultSource: options?.playDefaultSource }),
       },
       sessionToken
+    );
+  },
+
+  updateKioskConfig(
+    patch: Partial<KioskConfig>,
+    adminToken: string | null
+  ): Promise<{ kioskConfig: KioskConfig }> {
+    return requestJson(
+      '/api/kiosk',
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+      adminToken
     );
   },
 };

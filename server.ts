@@ -8,13 +8,16 @@ import express, { type Request, type Response } from 'express';
 import QRCode from 'qrcode';
 import { WebSocketServer } from 'ws';
 import {
+  DEFAULT_KIOSK_CONFIG,
   inferRolePreset,
+  normalizeKioskConfig,
   normalizeUserPermissions,
   ROLE_PRESET_PERMISSIONS,
 } from './src/shared/types.ts';
 import type {
   AdminAuthStatus,
   AudioSettings,
+  KioskConfig,
   OutputMode,
   PlaybackState,
   ScheduleActionType,
@@ -161,7 +164,7 @@ function getAuthStatus(
     requirePinForListeners: true,
     hasUserPins: userPins.length > 0,
     hasAdminAccount,
-    adminUsername: adminAccount ? adminAccount.username : null,
+    adminUsername: adminAccount && session?.role === 'admin' ? adminAccount.username : null,
     totpEnabled,
     requireDeviceAuth: true,
     deviceTrusted: Boolean(trustedDevice),
@@ -337,6 +340,7 @@ async function startServer(): Promise<void> {
           ...rawSettings,
           customAlsaDevice: '',
         },
+        kioskConfig: store.getKioskConfig(),
         auth,
         soloist: { ...soloist, wsUrl: 'local' },
         spotifyOAuth: { configured: spotifyOAuth.configured, connected: false },
@@ -352,6 +356,7 @@ async function startServer(): Promise<void> {
       stations: store.getStations(),
       spotifyPlaylists: store.getSpotifyPlaylists(),
       settings: store.getSettings(),
+      kioskConfig: store.getKioskConfig(),
       auth,
       soloist,
       spotifyOAuth,
@@ -360,6 +365,35 @@ async function startServer(): Promise<void> {
         auth.role === 'admin' || auth.permissions.schedules ? store.getScheduleRules() : [],
       scheduleStatus: scheduleEngine.getStatus(),
     });
+  });
+
+  app.get('/api/kiosk', (_req: Request, res: Response) => {
+    res.json({ kioskConfig: store.getKioskConfig() });
+  });
+
+  app.put('/api/kiosk', requireAdminAuth, (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const current = store.getKioskConfig();
+    const patch: Partial<KioskConfig> = {};
+
+    if (typeof body.style === 'string') {
+      const normalized = normalizeKioskConfig({ ...DEFAULT_KIOSK_CONFIG, style: body.style });
+      patch.style = normalized.style;
+    }
+    if (typeof body.showTopBar === 'boolean') {
+      patch.showTopBar = body.showTopBar;
+    }
+    if (typeof body.showEq === 'boolean') {
+      patch.showEq = body.showEq;
+    }
+    if (typeof body.showStationUrl === 'boolean') {
+      patch.showStationUrl = body.showStationUrl;
+    }
+
+    const updated =
+      Object.keys(patch).length > 0 ? store.updateKioskConfig(patch) : current;
+    audioController.broadcast('kioskConfig', updated);
+    res.json({ kioskConfig: updated });
   });
 
   app.get('/api/state', requireListenerAuth, (_req: Request, res: Response) => {
@@ -394,11 +428,13 @@ async function startServer(): Promise<void> {
       sendEvent('state', sanitizeReadOnlyState(currentState));
       sendEvent('stations', sanitizeActiveStationOnly(store.getStations(), currentState.stationId));
       sendEvent('scheduleStatus', scheduleEngine.getStatus());
+      sendEvent('kioskConfig', store.getKioskConfig());
     } else {
       sendEvent('state', audioController.getState());
       sendEvent('stations', store.getStations());
       sendEvent('spotifyPlaylists', store.getSpotifyPlaylists());
       sendEvent('settings', store.getSettings());
+      sendEvent('kioskConfig', store.getKioskConfig());
       sendEvent('soloist', soloistClient.getStatus());
       sendEvent('spotifyOAuth', getSpotifyOAuthStatus());
       sendEvent('reshuffleQuota', store.getReshuffleQuotaSnapshot());
@@ -429,6 +465,8 @@ async function startServer(): Promise<void> {
           sendEvent('stations', sanitizeActiveStationOnly(payload as Station[], activeId));
         } else if (eventName === 'scheduleStatus') {
           sendEvent('scheduleStatus', payload);
+        } else if (eventName === 'kioskConfig') {
+          sendEvent('kioskConfig', payload);
         }
         return;
       }

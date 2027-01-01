@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DEFAULT_KIOSK_CONFIG,
   inferRolePreset,
+  normalizeKioskConfig,
   normalizeUserPermissions,
   ROLE_PRESET_PERMISSIONS,
 } from '../src/shared/types.ts';
 import type {
   AudioSettings,
+  KioskConfig,
   PinSessionPolicy,
   ScheduleConfig,
   ScheduleDefaultOnSource,
@@ -93,6 +96,7 @@ interface PersistedConfig {
   scheduleConfig?: ScheduleConfig;
   schedules?: ScheduleRule[];
   settings: AudioSettings;
+  kioskConfig?: KioskConfig;
   stations: Station[];
 }
 
@@ -484,6 +488,7 @@ class BorixStore {
                 ? parsed.settings.liveSpectrumEnabled
                 : false,
           },
+          kioskConfig: normalizeKioskConfig(parsed.kioskConfig),
           stations:
             Array.isArray(parsed.stations) && parsed.stations.length > 0
               ? parsed.stations
@@ -1068,6 +1073,21 @@ class BorixStore {
     this.config = { ...this.config, settings: merged };
     this.saveConfig(this.config);
     return { ...merged };
+  }
+
+  // Kiosk Display Configuration
+  public getKioskConfig(): KioskConfig {
+    return normalizeKioskConfig(this.config.kioskConfig ?? DEFAULT_KIOSK_CONFIG);
+  }
+
+  public updateKioskConfig(partial: Partial<KioskConfig>): KioskConfig {
+    const merged = normalizeKioskConfig({
+      ...this.getKioskConfig(),
+      ...partial,
+    });
+    this.config = { ...this.config, kioskConfig: merged };
+    this.saveConfig(this.config);
+    return merged;
   }
 
   public getReshuffleQuotaSnapshot(now = Date.now()): SpotifyReshuffleQuota {

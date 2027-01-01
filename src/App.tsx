@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CalendarClock, KeyRound, Moon, ShieldCheck, Smartphone, Sun, X } from 'lucide-react';
-import { NO_PERMISSIONS } from './shared/types';
+import { CalendarClock, KeyRound, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { DEFAULT_KIOSK_CONFIG, NO_PERMISSIONS } from './shared/types';
 import type {
   AdminAuthStatus,
   AudioSettings,
+  KioskConfig,
   PlaybackState,
   ScheduleRule,
   ScheduleStatus,
@@ -19,7 +20,9 @@ import { TunerView } from './components/TunerView';
 import { SpotifyView } from './components/SpotifyView';
 import { BackOfficeView } from './components/BackOfficeView';
 import { ReadOnlyNowPlaying } from './components/ReadOnlyNowPlaying';
+import { KioskView } from './components/KioskView';
 import { AdminAuthModal } from './components/AdminAuthModal';
+import { PinSignInModal } from './components/PinSignInModal';
 import { ListenerSchedulesModal } from './components/ListenerSchedulesModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { useMediaSessionRemote } from './hooks/useMediaSessionRemote';
@@ -119,9 +122,12 @@ const INITIAL_AUTH: AdminAuthStatus = {
 };
 
 export default function App() {
+  const isKioskRoute =
+    typeof window !== 'undefined' && /^\/kiosk\/?$/i.test(window.location.pathname);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('tuner');
   const [backOfficeTab, setBackOfficeTab] = useState<
-    'stations' | 'spotify' | 'schedules' | 'hardware' | 'security'
+    'stations' | 'spotify' | 'schedules' | 'hardware' | 'kiosk' | 'security'
   >('stations');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -136,6 +142,7 @@ export default function App() {
   const [stations, setStations] = useState<Station[]>([]);
   const [spotifyPlaylists, setSpotifyPlaylists] = useState<SpotifyPlaylistPreset[]>([]);
   const [settings, setSettings] = useState<AudioSettings>(INITIAL_SETTINGS);
+  const [kioskConfig, setKioskConfig] = useState<KioskConfig>(DEFAULT_KIOSK_CONFIG);
   const [playbackState, setPlaybackState] = useState<PlaybackState>(INITIAL_STATE);
   const [auth, setAuth] = useState<AdminAuthStatus>(INITIAL_AUTH);
   const [soloist, setSoloist] = useState<SoloistStatus>({
@@ -167,9 +174,6 @@ export default function App() {
   const [gatePin, setGatePin] = useState('');
   const [gateError, setGateError] = useState<string | null>(null);
   const [gateBusy, setGateBusy] = useState(false);
-  const [quickTrustLabel, setQuickTrustLabel] = useState('');
-  const [quickTrustBusy, setQuickTrustBusy] = useState(false);
-  const [quickTrustDismissed, setQuickTrustDismissed] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeStreamUrlRef = useRef<string | null>(null);
@@ -231,6 +235,7 @@ export default function App() {
         setStations(data.stations);
         setSpotifyPlaylists(data.spotifyPlaylists || []);
         setSettings(data.settings);
+        if (data.kioskConfig) setKioskConfig(data.kioskConfig);
         setAuth(data.auth);
         if (data.soloist) setSoloist(data.soloist);
         if (data.spotifyOAuth) setSpotifyOAuth(data.spotifyOAuth);
@@ -251,6 +256,9 @@ export default function App() {
           },
           onSettings: (nextSettings) => {
             if (mounted) setSettings(nextSettings);
+          },
+          onKioskConfig: (nextConfig) => {
+            if (mounted) setKioskConfig(nextConfig);
           },
           onSoloist: (nextSoloist) => {
             if (mounted) setSoloist(nextSoloist);
@@ -377,8 +385,8 @@ export default function App() {
   };
 
   // Unified PIN Sign-In (works for both Listener User PINs and Admin PIN)
-  const handlePinSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handlePinSignIn = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     setGateError(null);
     if (!gatePin.trim()) {
       setGateError('Enter your PIN.');
@@ -420,35 +428,9 @@ export default function App() {
     }
     setSessionToken(null);
     setPendingAdminToken(null);
-    setQuickTrustDismissed(false);
     setActiveTab('tuner');
     setBootstrapRev((n) => n + 1);
     notify('Session locked.');
-  };
-
-  const handleQuickAuthorizeCurrentDevice = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!sessionToken) return;
-    setQuickTrustBusy(true);
-    try {
-      const res = await borixApi.trustCurrentDevice(
-        quickTrustLabel.trim() || 'Authorized Device',
-        sessionToken
-      );
-      setQuickTrustLabel('');
-      setAuth((prev) => ({
-        ...prev,
-        deviceTrusted: true,
-        deviceId: res.device.id,
-        deviceLabel: res.device.label,
-        trustedDeviceCount: res.devices.length,
-      }));
-      notify(`Authorized "${res.device.label}" for listener PIN login.`);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not authorize this device.');
-    } finally {
-      setQuickTrustBusy(false);
-    }
   };
 
   // Playback action handlers
@@ -675,6 +657,62 @@ export default function App() {
         { id: 'spotify' as ActiveTab, label: 'Spotify Connect' },
       ] as const);
 
+  const canUsePinInHeader =
+    auth.deviceTrusted && !auth.requiresAdminSetup && !auth.requiresTotpSetup;
+
+  const sharedAuthModals = (
+    <>
+      <PinSignInModal
+        open={showPinModal}
+        isReadOnlyViewer={isReadOnlyViewer}
+        pin={gatePin}
+        busy={gateBusy}
+        error={gateError}
+        onPinChange={(nextPin) => {
+          setGatePin(nextPin);
+          if (gateError) setGateError(null);
+        }}
+        onSubmit={handlePinSignIn}
+        onClose={() => setShowPinModal(false)}
+      />
+
+      {/* Universal Admin Sign-In / Mandatory 2FA Setup Modal */}
+      <AdminAuthModal
+        open={showAdminModal}
+        auth={auth}
+        initialPendingToken={pendingAdminToken}
+        onClose={() => setShowAdminModal(false)}
+        onPendingToken={(token, nextAuth) => {
+          setPendingAdminToken(token);
+          setAuth(nextAuth);
+        }}
+        onAuthenticated={({ token, auth: nextAuth, authorizedDeviceLabel }) => {
+          setPendingAdminToken(null);
+          setSessionToken(token);
+          setAuth(nextAuth);
+          setBootstrapRev((n) => n + 1);
+          if (authorizedDeviceLabel) {
+            notify(`Admin signed in and authorized "${authorizedDeviceLabel}".`);
+          } else {
+            notify('Signed in with Admin access.');
+          }
+        }}
+      />
+    </>
+  );
+
+  // Dedicated zero-login /kiosk display mode (no auth modals, no sign-in buttons, no footer)
+  if (isKioskRoute) {
+    return (
+      <KioskView
+        state={playbackState}
+        stations={stations}
+        settings={settings}
+        config={kioskConfig}
+      />
+    );
+  }
+
   // Live Read-Only Now Playing mode for all signed-out viewers (both unrecognized devices and PIN-pending browsers)
   if (isReadOnlyViewer) {
     return (
@@ -682,59 +720,83 @@ export default function App() {
         <audio ref={audioRef} preload="none" className="hidden" />
 
         <header className="sticky top-0 z-30 border-b border-[#E3DDD2] dark:border-[#2A2520] bg-[#F6F4EF]/95 dark:bg-[#141210]/95 backdrop-blur-sm">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-6">
             <span className="font-display text-xl sm:text-2xl font-extrabold tracking-[0.16em] uppercase text-[#1C1917] dark:text-[#F5F1EA] whitespace-nowrap shrink-0">
               BORIX
             </span>
-            <div aria-hidden="true" />
-            <button
-              type="button"
-              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="h-9 px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {theme === 'dark' ? (
+
+            <div className="shrink-0 flex items-center gap-2">
+              {canUsePinInHeader ? (
                 <>
-                  <Sun className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="hidden sm:inline">Light Mode</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminModal(true)}
+                    aria-label="Admin Sign In"
+                    className="h-9 px-2.5 sm:px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-[#1C1917] dark:text-[#F5F1EA] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/70"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+                    <span className="hidden sm:inline">Admin Sign In</span>
+                    <span className="sm:hidden">Admin</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGatePin('');
+                      setGateError(null);
+                      setShowPinModal(true);
+                    }}
+                    aria-label="Sign In with PIN"
+                    className="h-9 px-3 sm:px-3.5 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/70"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Sign In with PIN</span>
+                    <span className="sm:hidden">PIN</span>
+                  </button>
                 </>
               ) : (
-                <>
-                  <Moon className="w-3.5 h-3.5 text-amber-700" />
-                  <span className="hidden sm:inline">Dark Mode</span>
-                </>
+                <button
+                  type="button"
+                  onClick={() => setShowAdminModal(true)}
+                  aria-label={auth.requiresAdminSetup ? 'Set Up Admin Account' : 'Admin Sign In'}
+                  className="h-9 px-3 sm:px-3.5 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/70"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">
+                    {auth.requiresAdminSetup ? 'Set Up Admin Account' : 'Admin Sign In'}
+                  </span>
+                  <span className="sm:hidden">
+                    {auth.requiresAdminSetup ? 'Set Up Admin' : 'Admin Sign In'}
+                  </span>
+                </button>
               )}
-            </button>
+
+              <button
+                type="button"
+                onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                className="h-9 px-2.5 sm:px-3.5 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] hover:border-amber-600/60 dark:hover:border-amber-400/60 text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/70"
+              >
+                {theme === 'dark' ? (
+                  <>
+                    <Sun className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="hidden sm:inline">Light Mode</span>
+                  </>
+                ) : (
+                  <>
+                    <Moon className="w-3.5 h-3.5 text-amber-700" />
+                    <span className="hidden sm:inline">Dark Mode</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </header>
 
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
           <ReadOnlyNowPlaying
-            auth={auth}
             state={playbackState}
             stations={stations}
             settings={settings}
-            deviceLabel={auth.deviceTrusted ? auth.deviceLabel : null}
-            pendingAdminToken={pendingAdminToken}
-            onPendingAdminToken={(token, nextAuth) => {
-              setPendingAdminToken(token);
-              setAuth(nextAuth);
-            }}
-            onSignedIn={({ token, auth: nextAuth, authorizedDeviceLabel }) => {
-              setPendingAdminToken(null);
-              setSessionToken(token);
-              setAuth(nextAuth);
-              setQuickTrustDismissed(false);
-              setBootstrapRev((n) => n + 1);
-              if (nextAuth.role === 'user') {
-                setActiveTab('tuner');
-                notify(`Signed in as ${nextAuth.userLabel || 'Listener'}.`);
-              } else if (authorizedDeviceLabel) {
-                notify(`Admin signed in and authorized "${authorizedDeviceLabel}".`);
-              } else {
-                notify('Signed in with Admin access.');
-              }
-            }}
           />
         </main>
 
@@ -752,6 +814,8 @@ export default function App() {
         </footer>
 
         <OfflineIndicator />
+
+        {sharedAuthModals}
 
         {toast && (
           <div
@@ -849,47 +913,6 @@ export default function App() {
 
       {/* Main Content Container */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
-        {!loading && auth.authenticated && auth.role === 'admin' && !auth.deviceTrusted && !quickTrustDismissed && (
-          <form
-            onSubmit={handleQuickAuthorizeCurrentDevice}
-            className="rounded-xl border border-amber-600/35 dark:border-amber-400/30 bg-amber-50/75 dark:bg-amber-950/20 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center gap-3"
-          >
-            <div className="flex items-start gap-2.5 flex-1 min-w-0">
-              <Smartphone className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
-              <div className="text-xs text-[#5E564C] dark:text-[#B5ACA0]">
-                <span className="font-semibold text-[#1C1917] dark:text-[#F5F1EA]">
-                  This browser is not authorized yet.
-                </span>{' '}
-                Authorize it now so listeners can sign in with a PIN here, or dismiss for a temporary Admin session.
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <input
-                type="text"
-                maxLength={60}
-                value={quickTrustLabel}
-                onChange={(e) => setQuickTrustLabel(e.target.value)}
-                placeholder="Device name"
-                className="h-9 w-40 px-3 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-white dark:bg-[#1C1916] text-xs text-[#1C1917] dark:text-[#F5F1EA]"
-              />
-              <button
-                type="submit"
-                disabled={quickTrustBusy}
-                className="h-9 px-3.5 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-              >
-                {quickTrustBusy ? 'Saving...' : 'Authorize Device'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setQuickTrustDismissed(true)}
-                aria-label="Dismiss device authorization banner"
-                className="p-1.5 rounded-lg text-[#6B6257] hover:text-[#1C1917] dark:text-[#A1978A] dark:hover:text-[#F5F1EA] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </form>
-        )}
 
         {loading ? (
           <div className="space-y-6 animate-pulse">
@@ -973,6 +996,7 @@ export default function App() {
                 spotifyPlaylists={spotifyPlaylists}
                 spotifyOAuth={spotifyOAuth}
                 settings={settings}
+                kioskConfig={kioskConfig}
                 initialTab={backOfficeTab}
                 onAuthenticated={(token, nextAuth) => {
                   setSessionToken(token);
@@ -990,6 +1014,7 @@ export default function App() {
                 onSpotifyPlaylistsUpdated={setSpotifyPlaylists}
                 onSpotifyOAuthChanged={setSpotifyOAuth}
                 onSettingsUpdated={setSettings}
+                onKioskConfigUpdated={setKioskConfig}
                 schedules={schedules}
                 scheduleStatus={scheduleStatus}
                 onSchedulesUpdated={setSchedules}
@@ -1085,101 +1110,7 @@ export default function App() {
 
       <OfflineIndicator />
 
-      {/* Switch PIN Modal (used to change between User PINs and Admin PIN cleanly) */}
-      {showPinModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="switch-pin-heading"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
-        >
-          <div className="w-full max-w-sm rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-5 shadow-xl">
-            <div className="flex items-center justify-between gap-2">
-              <h2
-                id="switch-pin-heading"
-                className="font-display text-lg font-bold text-[#1C1917] dark:text-[#F5F1EA]"
-              >
-                Enter PIN
-              </h2>
-              <button
-                type="button"
-                onClick={() => setShowPinModal(false)}
-                aria-label="Close PIN dialog"
-                className="p-1.5 rounded-lg text-[#6B6257] hover:text-[#1C1917] dark:text-[#A1978A] dark:hover:text-[#F5F1EA] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handlePinSignIn} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="borix-switch-pin"
-                  className="block text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] mb-1.5"
-                >
-                  Listener PIN
-                </label>
-                <input
-                  id="borix-switch-pin"
-                  type="password"
-                  inputMode="numeric"
-                  autoFocus
-                  maxLength={8}
-                  value={gatePin}
-                  onChange={(e) => setGatePin(e.target.value.replace(/[^0-9]/g, ''))}
-                  placeholder="••••"
-                  className="w-full h-11 px-4 rounded-lg border border-[#DFD8CA] dark:border-[#322C26] bg-[#F7F4EE] dark:bg-[#141210] font-mono text-lg tracking-[0.35em] text-[#1C1917] dark:text-[#F5F1EA] focus:outline-none focus:border-amber-600 dark:focus:border-amber-400"
-                />
-              </div>
-
-              {gateError && (
-                <p className="text-xs font-medium text-red-700 dark:text-red-400">{gateError}</p>
-              )}
-
-              <div className="flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setShowPinModal(false)}
-                  className="px-4 py-2 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] text-xs font-medium text-[#5E564C] dark:text-[#B5ACA0] cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={gateBusy}
-                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-[#141210] text-xs font-semibold disabled:opacity-50 cursor-pointer"
-                >
-                  {gateBusy ? 'Verifying...' : 'Sign In'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Universal Admin Sign-In / Mandatory 2FA Modal (accessible on authorized listener devices too) */}
-      <AdminAuthModal
-        open={showAdminModal}
-        auth={auth}
-        initialPendingToken={pendingAdminToken}
-        onClose={() => setShowAdminModal(false)}
-        onPendingToken={(token, nextAuth) => {
-          setPendingAdminToken(token);
-          setAuth(nextAuth);
-        }}
-        onAuthenticated={({ token, auth: nextAuth, authorizedDeviceLabel }) => {
-          setPendingAdminToken(null);
-          setSessionToken(token);
-          setAuth(nextAuth);
-          setQuickTrustDismissed(false);
-          setBootstrapRev((n) => n + 1);
-          if (authorizedDeviceLabel) {
-            notify(`Admin signed in and authorized "${authorizedDeviceLabel}".`);
-          } else {
-            notify('Signed in with Admin access.');
-          }
-        }}
-      />
+      {sharedAuthModals}
 
       {/* Lightweight Sleep/Wake Schedules Modal for PIN Users with schedules permission */}
       <ListenerSchedulesModal

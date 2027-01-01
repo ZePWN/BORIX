@@ -42,7 +42,46 @@ interface RadioParadiseBlockSong {
 
 interface RadioParadiseBlockResponse {
   image_base?: string;
+  sched_time_millis?: number | string;
   song?: Record<string, RadioParadiseBlockSong>;
+}
+
+function normalizeTrackText(value?: string | null): string {
+  if (!value) return '';
+  return value.replace(/[\u00a0\s]+/g, ' ').trim().toLowerCase();
+}
+
+function trackKeysMatch(
+  aArtist?: string | null,
+  aTitle?: string | null,
+  bArtist?: string | null,
+  bTitle?: string | null
+): boolean {
+  const na = normalizeTrackText(aArtist);
+  const nt = normalizeTrackText(aTitle);
+  const ba = normalizeTrackText(bArtist);
+  const bt = normalizeTrackText(bTitle);
+  return Boolean(na && nt && na === ba && nt === bt);
+}
+
+function parseIcyTitle(
+  raw: string,
+  fallbackArtist: string
+): { artist: string; title: string } | null {
+  const cleaned = raw.replace(/[\u00a0\s]+/g, ' ').trim();
+  if (!cleaned) return null;
+  const separators = [' - ', ' – '];
+  for (const sep of separators) {
+    const idx = cleaned.indexOf(sep);
+    if (idx > 0 && idx < cleaned.length - sep.length) {
+      const artist = cleaned.slice(0, idx).trim();
+      const title = cleaned.slice(idx + sep.length).trim();
+      if (artist && title) {
+        return { artist, title };
+      }
+    }
+  }
+  return { artist: fallbackArtist, title: cleaned };
 }
 
 const PREVIEW_SPOTIFY_TRACKS: Array<{
@@ -159,7 +198,14 @@ function parseAplayOutput(stdout: string): ParsedAlsaCard[] {
 
 export class AudioController {
   private mpvProcess: ChildProcess | null = null;
-  private metadataTimer: ReturnType<typeof setInterval> | null = null;
+  private mpvIpcSocket: net.Socket | null = null;
+  private mpvIpcRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastIcyKey: string | null = null;
+  private lastIcyUpdate: { artist: string; title: string; at: number } | null = null;
+  private metadataTimer: ReturnType<typeof setTimeout> | null = null;
+  private metadataFetchSeq = 0;
+  private rpActiveTrackKey: string | null = null;
+  private rpActiveDurationMs: number | null = null;
   private channelArtTimer: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<StateListener>();
   private state: PlaybackState;
@@ -290,10 +336,14 @@ export class AudioController {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 5000);
         try {
-          const resp = await fetch(`https://api.radioparadise.com/api/now_playing?chan=${chan}`, {
-            signal: controller.signal,
-            headers: { Accept: 'application/json' },
-          });
+          const resp = await fetch(
+            `https://api.radioparadise.com/api/now_playing?chan=${chan}&_=${Date.now()}`,
+            {
+              signal: controller.signal,
+              cache: 'no-store',
+              headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+            }
+          );
           if (!resp.ok) return;
           const data = (await resp.json()) as RadioParadiseNowPlaying;
           const rawCover = data.cover_med || data.cover;
@@ -405,7 +455,26 @@ export class AudioController {
     this.broadcast('state', this.getState());
   }
 
+  private stopMpvIpcObserver(): void {
+    if (this.mpvIpcRetryTimer) {
+      clearTimeout(this.mpvIpcRetryTimer);
+      this.mpvIpcRetryTimer = null;
+    }
+    if (this.mpvIpcSocket) {
+      try {
+        this.mpvIpcSocket.removeAllListeners();
+        this.mpvIpcSocket.destroy();
+      } catch {
+        // Already closed
+      }
+      this.mpvIpcSocket = null;
+    }
+    this.lastIcyKey = null;
+    this.lastIcyUpdate = null;
+  }
+
   private stopMpvProcess(): void {
+    this.stopMpvIpcObserver();
     if (this.mpvProcess) {
       try {
         this.mpvProcess.removeAllListeners();
@@ -418,10 +487,167 @@ export class AudioController {
   }
 
   private stopMetadataPoller(): void {
+    this.metadataFetchSeq += 1;
     if (this.metadataTimer) {
-      clearInterval(this.metadataTimer);
+      clearTimeout(this.metadataTimer);
       this.metadataTimer = null;
     }
+    this.rpActiveTrackKey = null;
+    this.rpActiveDurationMs = null;
+  }
+
+  private scheduleNextMetadataPoll(
+    station: Station,
+    quality: StreamQuality,
+    delayMs: number,
+    seq: number
+  ): void {
+    if (seq !== this.metadataFetchSeq) return;
+    if (this.state.source !== 'radio' || this.state.stationId !== station.id) return;
+    if (this.state.status !== 'playing') return;
+
+    if (this.metadataTimer) {
+      clearTimeout(this.metadataTimer);
+    }
+    const clampedDelay = Math.max(1_500, Math.min(25_000, Math.round(delayMs)));
+    this.metadataTimer = setTimeout(() => {
+      this.metadataTimer = null;
+      if (this.state.source === 'radio' && this.state.stationId === station.id && this.state.status === 'playing') {
+        void this.fetchRadioParadiseMetadata(station, quality);
+      }
+    }, clampedDelay);
+  }
+
+  private handleMpvIcyTitle(rawTitle: string): void {
+    if (this.state.source !== 'radio' || this.state.status !== 'playing' || !this.state.stationId) {
+      return;
+    }
+    const station = store.getStationById(this.state.stationId);
+    if (!station) return;
+
+    const parsed = parseIcyTitle(rawTitle, station.name);
+    if (!parsed) return;
+
+    const nextKey = `${normalizeTrackText(parsed.artist)}::${normalizeTrackText(parsed.title)}`;
+    if (this.lastIcyKey === nextKey) return;
+    this.lastIcyKey = nextKey;
+    this.lastIcyUpdate = { artist: parsed.artist, title: parsed.title, at: Date.now() };
+
+    const prevTrack = this.state.track;
+    const isSameTrack = trackKeysMatch(
+      prevTrack?.artist,
+      prevTrack?.title,
+      parsed.artist,
+      parsed.title
+    );
+    const isRp = station.rpChannel !== null && station.rpChannel !== undefined;
+
+    if (!isSameTrack) {
+      if (prevTrack && normalizeTrackText(prevTrack.artist) !== normalizeTrackText(station.name)) {
+        this.pushHistoryTrack(prevTrack);
+      }
+      this.state.track = {
+        artist: parsed.artist,
+        title: parsed.title,
+        album: isRp ? undefined : prevTrack?.album,
+        coverUrl: isRp ? station.thumbnailUrl : station.thumbnailUrl || prevTrack?.coverUrl,
+        bitrateLabel:
+          this.state.quality === 'flac' && station.flacStreamUrl
+            ? 'FLAC Lossless'
+            : '320 kbps AAC',
+        updatedAt: new Date().toISOString(),
+      };
+      if (isRp) {
+        this.state.trackProgress = null;
+        this.rpActiveTrackKey = null;
+        this.rpActiveDurationMs = null;
+      }
+      this.emitState();
+    }
+
+    // Trigger an immediate API refresh on Radio Paradise so artwork, album, duration, and queue sync
+    if (isRp) {
+      void this.fetchRadioParadiseMetadata(station, this.state.quality);
+    }
+  }
+
+  private startMpvIpcObserver(child: ChildProcess, attempts = 0): void {
+    if (this.mpvProcess !== child) return;
+    const sockPath = '/tmp/borix-mpv.sock';
+    if (!fs.existsSync(sockPath)) {
+      if (attempts < 20) {
+        this.mpvIpcRetryTimer = setTimeout(() => {
+          this.mpvIpcRetryTimer = null;
+          this.startMpvIpcObserver(child, attempts + 1);
+        }, 250);
+      }
+      return;
+    }
+
+    let lineBuffer = '';
+    const client = net.createConnection(sockPath, () => {
+      if (this.mpvProcess !== child) {
+        client.destroy();
+        return;
+      }
+      try {
+        client.write(`${JSON.stringify({ command: ['observe_property', 1, 'metadata'] })}\n`);
+      } catch {
+        client.destroy();
+      }
+    });
+
+    this.mpvIpcSocket = client;
+
+    client.on('data', (chunk) => {
+      if (this.mpvIpcSocket !== client || this.mpvProcess !== child) return;
+      lineBuffer += chunk.toString('utf8');
+      let newlineIdx = lineBuffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const line = lineBuffer.slice(0, newlineIdx).trim();
+        lineBuffer = lineBuffer.slice(newlineIdx + 1);
+        newlineIdx = lineBuffer.indexOf('\n');
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as {
+            event?: string;
+            name?: string;
+            data?: Record<string, unknown> | null;
+          };
+          if (msg.event === 'property-change' && msg.name === 'metadata' && msg.data && typeof msg.data === 'object') {
+            const icy =
+              (typeof msg.data['icy-title'] === 'string' && msg.data['icy-title']) ||
+              (typeof msg.data['StreamTitle'] === 'string' && msg.data['StreamTitle']) ||
+              (typeof msg.data['title'] === 'string' && msg.data['title']) ||
+              '';
+            if (icy) {
+              this.handleMpvIcyTitle(icy);
+            }
+          }
+        } catch {
+          // Ignore malformed IPC JSON lines
+        }
+      }
+    });
+
+    client.on('error', () => {
+      if (this.mpvIpcSocket === client) {
+        this.mpvIpcSocket = null;
+      }
+      client.destroy();
+    });
+
+    client.on('close', () => {
+      if (this.mpvIpcSocket === client) {
+        this.mpvIpcSocket = null;
+      }
+      if (this.mpvProcess === child && attempts < 20) {
+        this.mpvIpcRetryTimer = setTimeout(() => {
+          this.mpvIpcRetryTimer = null;
+          this.startMpvIpcObserver(child, attempts + 1);
+        }, 1_000);
+      }
+    });
   }
 
   private sendMpvVolume(volume: number): void {
@@ -486,7 +712,8 @@ export class AudioController {
       '--input-ipc-server=/tmp/borix-mpv.sock',
       `--volume=${safeVolume}`,
       '--cache=yes',
-      '--demuxer-max-bytes=4MiB',
+      '--demuxer-max-bytes=512KiB',
+      '--demuxer-readahead-secs=6',
     ];
 
     if (usePipeWire) {
@@ -504,9 +731,11 @@ export class AudioController {
     });
 
     this.mpvProcess = child;
+    this.startMpvIpcObserver(child);
 
     child.on('error', (err) => {
       if (this.mpvProcess === child) {
+        this.stopMpvIpcObserver();
         this.mpvProcess = null;
         this.state.status = 'stopped';
         this.state.lastError = `Audio playback error: ${err.message}`;
@@ -516,6 +745,7 @@ export class AudioController {
 
     child.on('exit', (code) => {
       if (this.mpvProcess === child) {
+        this.stopMpvIpcObserver();
         this.mpvProcess = null;
         if (this.state.source === 'radio' && this.state.status === 'playing' && code !== 0) {
           this.state.status = 'stopped';
@@ -535,23 +765,50 @@ export class AudioController {
       return;
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6500);
-    try {
-      const [npRes, blockRes] = await Promise.all([
-        fetch(`https://api.radioparadise.com/api/now_playing?chan=${chan}`, {
-          signal: controller.signal,
-          headers: { Accept: 'application/json' },
-        }),
-        fetch(`https://api.radioparadise.com/api/get_block?chan=${chan}&info=true`, {
-          signal: controller.signal,
-          headers: { Accept: 'application/json' },
-        }).catch(() => null),
-      ]);
+    const seq = ++this.metadataFetchSeq;
+    const cacheBust = Date.now();
+    const npController = new AbortController();
+    const npTimeout = setTimeout(() => npController.abort(), 5_500);
+    let nextPollMs = 15_000;
 
-      if (!npRes.ok) return;
+    try {
+      const npRes = await fetch(
+        `https://api.radioparadise.com/api/now_playing?chan=${chan}&_=${cacheBust}`,
+        {
+          signal: npController.signal,
+          cache: 'no-store',
+          headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+        }
+      );
+
+      if (seq !== this.metadataFetchSeq) return;
+      if (!npRes.ok) {
+        nextPollMs = 5_000;
+        return;
+      }
+
       const data = (await npRes.json()) as RadioParadiseNowPlaying;
-      if (this.state.source !== 'radio' || this.state.stationId !== station.id) {
+      if (
+        seq !== this.metadataFetchSeq ||
+        this.state.source !== 'radio' ||
+        this.state.stationId !== station.id
+      ) {
+        return;
+      }
+
+      const nextArtist = (data.artist || station.name).trim();
+      const nextTitle = (data.title || 'Live Broadcast').trim();
+      const nextTrackKey = `${normalizeTrackText(nextArtist)}::${normalizeTrackText(nextTitle)}`;
+
+      // If the audio stream's inline ICY metadata just announced a new song within the last 8s,
+      // don't revert Now Playing back to the previous song while Radio Paradise's web API catches up.
+      const recentIcy = this.lastIcyUpdate;
+      if (
+        recentIcy &&
+        Date.now() - recentIcy.at < 8_000 &&
+        !trackKeysMatch(recentIcy.artist, recentIcy.title, nextArtist, nextTitle)
+      ) {
+        nextPollMs = 1_500;
         return;
       }
 
@@ -566,19 +823,15 @@ export class AudioController {
         this.state.channelArt = { ...this.channelArt };
       }
 
-      const nextArtist = (data.artist || station.name).trim();
-      const nextTitle = (data.title || 'Live Broadcast').trim();
-
       // Record previous track into rolling history when song changes
       const prevTrack = this.state.track;
       const trackChanged = Boolean(
         prevTrack &&
           prevTrack.title &&
           prevTrack.artist &&
-          (prevTrack.title.toLowerCase() !== nextTitle.toLowerCase() ||
-            prevTrack.artist.toLowerCase() !== nextArtist.toLowerCase())
+          !trackKeysMatch(prevTrack.artist, prevTrack.title, nextArtist, nextTitle)
       );
-      if (trackChanged && prevTrack && prevTrack.artist !== station.name) {
+      if (trackChanged && prevTrack && normalizeTrackText(prevTrack.artist) !== normalizeTrackText(station.name)) {
         this.pushHistoryTrack(prevTrack);
       }
 
@@ -598,125 +851,179 @@ export class AudioController {
         Number.isFinite(remainingSecRaw) && remainingSecRaw >= 0
           ? Math.round(remainingSecRaw * 1000)
           : null;
-      let resolvedRpProgress: TrackProgress | null = null;
 
-      // Parse upcoming & preceding songs from Radio Paradise block feed
-      if (blockRes && blockRes.ok) {
-        try {
-          const blockData = (await blockRes.json()) as RadioParadiseBlockResponse;
-          const imgBaseRaw = blockData.image_base || '//img.radioparadise.com/';
-          const imgBase = imgBaseRaw.startsWith('//')
-            ? `https:${imgBaseRaw}`
-            : imgBaseRaw.startsWith('https://')
-              ? imgBaseRaw
-              : 'https://img.radioparadise.com/';
-
-          const songs = Object.keys(blockData.song || {})
-            .sort((a, b) => Number(a) - Number(b))
-            .map((k) => blockData.song![k])
-            .filter((s): s is RadioParadiseBlockSong => Boolean(s && s.title && s.artist));
-
-          const normalizeCover = (c?: string): string | undefined => {
-            if (!c) return undefined;
-            if (c.startsWith('https://')) return c;
-            if (c.startsWith('//')) return `https:${c}`;
-            const cleaned = c.replace(/^\/+/, '');
-            return `${imgBase.replace(/\/+$/, '')}/${cleaned}`;
-          };
-
-          const toQueueTrack = (s: RadioParadiseBlockSong, idx: number): QueueTrack => ({
-            id: `rp-${chan}-${s.event || s.song_id || idx}`,
-            title: (s.title || '').trim(),
-            artist: (s.artist || '').trim(),
-            album: s.album ? String(s.album).trim() : undefined,
-            coverUrl: normalizeCover(s.cover_med || s.cover),
-          });
-
-          const matchIdx = songs.findIndex(
-            (s) =>
-              (s.title || '').trim().toLowerCase() === nextTitle.toLowerCase() &&
-              (s.artist || '').trim().toLowerCase() === nextArtist.toLowerCase()
-          );
-
-          if (matchIdx !== -1) {
-            const matchedSong = songs[matchIdx];
-            const rawDur =
-              matchedSong.duration !== undefined && matchedSong.duration !== null
-                ? Number(matchedSong.duration)
-                : NaN;
-            if (Number.isFinite(rawDur) && rawDur > 0) {
-              // Radio Paradise block durations are in milliseconds (e.g. 245000); guard against seconds
-              const durationMs = Math.round(rawDur >= 10_000 ? rawDur : rawDur * 1000);
-              if (durationMs > 0) {
-                const positionMs =
-                  remainingMs !== null
-                    ? Math.max(0, Math.min(durationMs, durationMs - remainingMs))
-                    : 0;
-                resolvedRpProgress = {
-                  positionMs,
-                  durationMs,
-                  syncedAt: Date.now(),
-                };
-              }
-            }
-
-            const upcoming = songs.slice(matchIdx + 1).map(toQueueTrack);
-            this.state.queue = upcoming;
-            this.state.queueSourceNote =
-              upcoming.length > 0
-                ? 'Radio Paradise live block'
-                : 'Next Radio Paradise block loading shortly';
-
-            // Pre-populate earlier songs from the block into Previous if not already present
-            const blockEarlier = songs.slice(0, matchIdx).reverse().map(toQueueTrack);
-            for (const earlier of blockEarlier.reverse()) {
-              const key = `${earlier.artist.toLowerCase()}::${earlier.title.toLowerCase()}`;
-              const exists = this.state.history.some(
-                (h) => `${h.artist.toLowerCase()}::${h.title.toLowerCase()}` === key
-              );
-              if (!exists) {
-                this.state.history = [earlier, ...this.state.history].slice(0, 15);
-              }
-            }
-          } else if (songs.length > 0) {
-            // If current song wasn't matched verbatim, list remaining block songs as upcoming
-            const upcoming = songs
-              .filter(
-                (s) =>
-                  (s.title || '').trim().toLowerCase() !== nextTitle.toLowerCase()
-              )
-              .slice(0, 6)
-              .map(toQueueTrack);
-            this.state.queue = upcoming;
-            this.state.queueSourceNote = 'Radio Paradise live block';
-          }
-        } catch {
-          // Keep existing queue silently if block JSON fails
+      // Schedule next poll right after the track's expected end (with a short cap for periodic drift correction)
+      if (remainingMs !== null) {
+        if (remainingMs <= 3_000) {
+          nextPollMs = 2_000;
+        } else {
+          nextPollMs = Math.min(20_000, remainingMs + 1_000);
         }
       }
 
-      if (resolvedRpProgress) {
-        this.state.trackProgress = resolvedRpProgress;
-      } else if (trackChanged) {
-        this.state.trackProgress = null;
-      } else if (
-        remainingMs !== null &&
-        this.state.trackProgress &&
-        this.state.trackProgress.durationMs > 0
-      ) {
-        const dur = this.state.trackProgress.durationMs;
+      // Immediately refresh progress if we already know this track's duration
+      const knownDur =
+        this.rpActiveTrackKey === nextTrackKey ? this.rpActiveDurationMs : null;
+      if (knownDur && knownDur > 0 && remainingMs !== null) {
         this.state.trackProgress = {
-          positionMs: Math.max(0, Math.min(dur, dur - remainingMs)),
-          durationMs: dur,
+          positionMs: Math.max(0, Math.min(knownDur, knownDur - remainingMs)),
+          durationMs: knownDur,
           syncedAt: Date.now(),
         };
+      } else if (trackChanged) {
+        this.state.trackProgress = null;
+        this.rpActiveTrackKey = null;
+        this.rpActiveDurationMs = null;
       }
 
+      // Emit fast now_playing update immediately without waiting for get_block
       this.emitState();
+
+      // Enrich duration, upcoming queue, and earlier history from get_block without blocking track updates
+      const blockController = new AbortController();
+      const blockTimeout = setTimeout(() => blockController.abort(), 5_500);
+      try {
+        const blockRes = await fetch(
+          `https://api.radioparadise.com/api/get_block?chan=${chan}&info=true&_=${Date.now()}`,
+          {
+            signal: blockController.signal,
+            cache: 'no-store',
+            headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+          }
+        );
+
+        if (
+          !blockRes.ok ||
+          seq !== this.metadataFetchSeq ||
+          this.state.source !== 'radio' ||
+          this.state.stationId !== station.id
+        ) {
+          return;
+        }
+
+        const blockData = (await blockRes.json()) as RadioParadiseBlockResponse;
+        if (
+          seq !== this.metadataFetchSeq ||
+          this.state.source !== 'radio' ||
+          this.state.stationId !== station.id
+        ) {
+          return;
+        }
+
+        const imgBaseRaw = blockData.image_base || '//img.radioparadise.com/';
+        const imgBase = imgBaseRaw.startsWith('//')
+          ? `https:${imgBaseRaw}`
+          : imgBaseRaw.startsWith('https://')
+            ? imgBaseRaw
+            : 'https://img.radioparadise.com/';
+
+        const songs = Object.keys(blockData.song || {})
+          .sort((a, b) => Number(a) - Number(b))
+          .map((k) => blockData.song![k])
+          .filter((s): s is RadioParadiseBlockSong => Boolean(s && s.title && s.artist));
+
+        const normalizeCover = (c?: string): string | undefined => {
+          if (!c) return undefined;
+          if (c.startsWith('https://')) return c;
+          if (c.startsWith('//')) return `https:${c}`;
+          const cleaned = c.replace(/^\/+/, '');
+          return `${imgBase.replace(/\/+$/, '')}/${cleaned}`;
+        };
+
+        const toQueueTrack = (s: RadioParadiseBlockSong, idx: number): QueueTrack => ({
+          id: `rp-${chan}-${s.event || s.song_id || idx}`,
+          title: (s.title || '').replace(/[\u00a0\s]+/g, ' ').trim(),
+          artist: (s.artist || '').replace(/[\u00a0\s]+/g, ' ').trim(),
+          album: s.album ? String(s.album).replace(/[\u00a0\s]+/g, ' ').trim() : undefined,
+          coverUrl: normalizeCover(s.cover_med || s.cover),
+        });
+
+        const matchIdx = songs.findIndex((s) =>
+          trackKeysMatch(s.artist, s.title, nextArtist, nextTitle)
+        );
+
+        let blockUpdated = false;
+
+        if (matchIdx !== -1) {
+          const matchedSong = songs[matchIdx];
+          const rawDur =
+            matchedSong.duration !== undefined && matchedSong.duration !== null
+              ? Number(matchedSong.duration)
+              : NaN;
+          if (Number.isFinite(rawDur) && rawDur > 0) {
+            // Radio Paradise block durations are in milliseconds (e.g. 245000); guard against seconds
+            const durationMs = Math.round(rawDur >= 10_000 ? rawDur : rawDur * 1000);
+            if (durationMs > 0) {
+              this.rpActiveTrackKey = nextTrackKey;
+              this.rpActiveDurationMs = durationMs;
+              const elapsedSinceNp = Math.max(0, Date.now() - cacheBust);
+              const adjustedRemainingMs =
+                remainingMs !== null ? Math.max(0, remainingMs - elapsedSinceNp) : null;
+              const positionMs =
+                adjustedRemainingMs !== null
+                  ? Math.max(0, Math.min(durationMs, durationMs - adjustedRemainingMs))
+                  : 0;
+              this.state.trackProgress = {
+                positionMs,
+                durationMs,
+                syncedAt: Date.now(),
+              };
+              blockUpdated = true;
+            }
+          }
+
+          const upcoming = songs.slice(matchIdx + 1).map(toQueueTrack);
+          this.state.queue = upcoming;
+          this.state.queueSourceNote =
+            upcoming.length > 0
+              ? 'Radio Paradise live block'
+              : 'Next Radio Paradise block loading shortly';
+          blockUpdated = true;
+
+          // Pre-populate earlier songs from the block into Previous if not already present
+          const blockEarlier = songs.slice(0, matchIdx).reverse().map(toQueueTrack);
+          for (const earlier of blockEarlier.reverse()) {
+            const key = `${normalizeTrackText(earlier.artist)}::${normalizeTrackText(earlier.title)}`;
+            const exists = this.state.history.some(
+              (h) => `${normalizeTrackText(h.artist)}::${normalizeTrackText(h.title)}` === key
+            );
+            if (!exists) {
+              this.state.history = [earlier, ...this.state.history].slice(0, 15);
+            }
+          }
+        } else if (songs.length > 0) {
+          // Around block boundaries, get_block already points to the upcoming block; list all its songs as Up Next
+          const schedMs =
+            blockData.sched_time_millis !== undefined
+              ? Number(blockData.sched_time_millis)
+              : NaN;
+          const isUpcomingBlock = Number.isFinite(schedMs) && schedMs > Date.now() - 2_000;
+          const upcoming = (isUpcomingBlock
+            ? songs
+            : songs.filter((s) => !trackKeysMatch(s.artist, s.title, nextArtist, nextTitle))
+          )
+            .slice(0, 6)
+            .map(toQueueTrack);
+          this.state.queue = upcoming;
+          this.state.queueSourceNote = isUpcomingBlock
+            ? 'Next Radio Paradise live block'
+            : 'Radio Paradise live block';
+          blockUpdated = true;
+        }
+
+        if (blockUpdated) {
+          this.emitState();
+        }
+      } catch {
+        // Keep existing queue/progress silently if block JSON fails
+      } finally {
+        clearTimeout(blockTimeout);
+      }
     } catch {
-      // Keep existing track info silently if metadata fetch times out
+      nextPollMs = 5_000;
     } finally {
-      clearTimeout(timeout);
+      clearTimeout(npTimeout);
+      this.scheduleNextMetadataPoll(station, quality, nextPollMs, seq);
     }
   }
 
@@ -744,11 +1051,6 @@ export class AudioController {
     if (station.rpChannel !== null && station.rpChannel !== undefined) {
       this.state.queueSourceNote = 'Loading Radio Paradise upcoming set...';
       void this.fetchRadioParadiseMetadata(station, quality);
-      this.metadataTimer = setInterval(() => {
-        if (this.state.source === 'radio' && this.state.stationId === station.id) {
-          void this.fetchRadioParadiseMetadata(station, quality);
-        }
-      }, 20_000);
     } else {
       this.state.queueSourceNote =
         'Live radio streams do not publish upcoming songs. Previously played tracks appear as metadata updates.';
