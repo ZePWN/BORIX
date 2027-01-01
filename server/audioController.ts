@@ -325,6 +325,8 @@ export class AudioController {
   private rpActiveTrackKey: string | null = null;
   private rpActiveDurationMs: number | null = null;
   private channelArtTimer: ReturnType<typeof setInterval> | null = null;
+  private startupVolumeTimer: ReturnType<typeof setTimeout> | null = null;
+  private startupVolumeApplied = false;
   private listeners = new Set<StateListener>();
   private state: PlaybackState;
   private channelArt: Record<number, string> = {};
@@ -341,7 +343,7 @@ export class AudioController {
       stationId: null,
       streamUrl: null,
       quality: settings.preferredQuality,
-      volume: Math.min(settings.defaultVolume, settings.maxVolume),
+      volume: Math.max(0, Math.min(settings.maxVolume, Math.round(settings.defaultVolume))),
       muted: false,
       driverMode,
       activeAlsaDevice: initialAlsa,
@@ -360,6 +362,12 @@ export class AudioController {
       lastError: null,
       updatedAt: new Date().toISOString(),
     };
+
+    // Apply configured default startup volume to PipeWire/PulseAudio/ALSA right at boot
+    // so the sink isn't left muted or at a stale OS level until the user touches the slider.
+    if (driverMode === 'alsa') {
+      this.applyStartupHardwareVolume();
+    }
 
     // Periodically hydrate live Radio Paradise cover art for Favorites thumbnails
     void this.refreshRadioParadiseChannelArt();
@@ -937,11 +945,37 @@ export class AudioController {
     });
   }
 
-  private sendMpvVolume(volume: number): void {
+  private clearStartupVolumeTimer(): void {
+    if (this.startupVolumeTimer) {
+      clearTimeout(this.startupVolumeTimer);
+      this.startupVolumeTimer = null;
+    }
+  }
+
+  private applyStartupHardwareVolume(attempt = 0): void {
+    this.clearStartupVolumeTimer();
+    const retryDelaysMs = [1_500, 3_000, 6_000, 10_000];
+    const applied = this.applyHardwareVolume(this.state.volume, this.state.muted);
+    if (applied) {
+      this.startupVolumeApplied = true;
+      return;
+    }
+    if (attempt < retryDelaysMs.length) {
+      this.startupVolumeTimer = setTimeout(() => {
+        this.startupVolumeTimer = null;
+        if (!this.startupVolumeApplied) {
+          this.applyStartupHardwareVolume(attempt + 1);
+        }
+      }, retryDelaysMs[attempt]);
+    }
+  }
+
+  private sendMpvVolume(volume: number, muted = false): void {
     const sockPath = '/tmp/borix-mpv.sock';
     if (!this.mpvProcess || !fs.existsSync(sockPath)) return;
     try {
       const client = net.createConnection(sockPath, () => {
+        client.write(`${JSON.stringify({ command: ['set_property', 'mute', muted] })}\n`);
         client.write(`${JSON.stringify({ command: ['set_property', 'volume', volume] })}\n`);
         client.end();
       });
@@ -953,33 +987,52 @@ export class AudioController {
     }
   }
 
-  private applyHardwareVolume(volume: number, muted: boolean): void {
-    if (this.state.driverMode !== 'alsa') return;
+  private applyHardwareVolume(volume: number, muted: boolean): boolean {
+    if (this.state.driverMode !== 'alsa') return false;
     const safeVol = muted ? 0 : Math.max(0, Math.min(100, Math.round(volume)));
-    this.sendMpvVolume(safeVol);
     const levelArg = `${safeVol}%`;
+    let hwApplied = false;
 
     if (hasHostSoundServer()) {
-      spawnSync('pactl', ['set-sink-mute', '@DEFAULT_SINK@', muted ? '1' : '0'], {
+      const volRes = spawnSync('pactl', ['set-sink-volume', '@DEFAULT_SINK@', levelArg], {
         stdio: 'ignore',
       });
-      const pactlVol = spawnSync('pactl', ['set-sink-volume', '@DEFAULT_SINK@', levelArg], {
+      const muteRes = spawnSync('pactl', ['set-sink-mute', '@DEFAULT_SINK@', muted ? '1' : '0'], {
         stdio: 'ignore',
       });
-      if (pactlVol.status === 0) {
-        return;
+      if (volRes.status === 0 && muteRes.status === 0) {
+        hwApplied = true;
       }
     }
 
-    const mixers = ['Headphone', 'PCM', 'Master', 'Digital', 'Speaker'];
-    for (const control of mixers) {
-      const res = spawnSync('amixer', ['sset', control, levelArg], {
-        stdio: 'ignore',
-      });
-      if (res.status === 0) {
-        break;
+    if (!hwApplied) {
+      const mixers = ['Headphone', 'PCM', 'Master', 'Digital', 'Speaker'];
+      for (const control of mixers) {
+        const resWithMute = spawnSync(
+          'amixer',
+          ['sset', control, levelArg, muted ? 'mute' : 'unmute'],
+          { stdio: 'ignore' }
+        );
+        if (resWithMute.status === 0) {
+          hwApplied = true;
+          break;
+        }
+        // Some ALSA mixer controls only expose a volume level without a mute switch
+        const resLevelOnly = spawnSync('amixer', ['sset', control, levelArg], {
+          stdio: 'ignore',
+        });
+        if (resLevelOnly.status === 0) {
+          hwApplied = true;
+          break;
+        }
       }
     }
+
+    // Keep mpv at unity gain (100) when the hardware/PipeWire sink controls volume so
+    // we don't double-attenuate (e.g. 50% * 50% = 25%). Fall back to mpv software volume
+    // only when no system mixer responded.
+    this.sendMpvVolume(muted ? 0 : hwApplied ? 100 : safeVol, muted);
+    return hwApplied;
   }
 
   private startMpvStream(streamUrl: string): void {
@@ -992,12 +1045,22 @@ export class AudioController {
     this.state.activeAlsaDevice = alsaDevice;
 
     const safeVolume = this.state.muted ? 0 : Math.max(0, Math.min(100, Math.round(this.state.volume)));
+    // Always sync & unmute the host sink before spawning mpv so playback starts at the
+    // configured volume instead of a silent/muted boot state.
+    const hwApplied = this.applyHardwareVolume(this.state.volume, this.state.muted);
+    if (hwApplied) {
+      this.startupVolumeApplied = true;
+      this.clearStartupVolumeTimer();
+    }
+    const mpvVolume = this.state.muted ? 0 : hwApplied ? 100 : safeVolume;
+
     const args = [
       '--no-video',
       '--no-terminal',
       '--really-quiet',
       '--input-ipc-server=/tmp/borix-mpv.sock',
-      `--volume=${safeVolume}`,
+      `--mute=${this.state.muted ? 'yes' : 'no'}`,
+      `--volume=${mpvVolume}`,
       '--cache=yes',
       '--demuxer-max-bytes=256KiB',
       '--demuxer-readahead-secs=4',
@@ -1554,6 +1617,8 @@ export class AudioController {
       this.state.muted = nextMuted;
     }
 
+    this.startupVolumeApplied = true;
+    this.clearStartupVolumeTimer();
     this.applyHardwareVolume(this.state.volume, this.state.muted);
 
     // If mpv is playing on Pi and ALSA mixer didn't exist, restarting volume isn't needed when amixer works
@@ -1761,6 +1826,7 @@ export class AudioController {
     const takeoverEvents = new Set(['session_connected', 'playing', 'started', 'changed', 'track_changed']);
     if (takeoverEvents.has(ev)) {
       const switchedFromRadio = this.state.source === 'radio';
+      const switchedFromNonSpotify = this.state.source !== 'spotify';
       const contextChanged = Boolean(
         payload.contextUri &&
           this.state.spotify.contextUri &&
@@ -1772,6 +1838,14 @@ export class AudioController {
       if (settings.autoTakeoverSpotify || switchedFromRadio) {
         this.stopMpvProcess();
         this.stopMetadataPoller();
+      }
+      if (switchedFromNonSpotify) {
+        // Ensure the hardware sink is unmuted and at BORIX's configured level when Spotify starts
+        const hwApplied = this.applyHardwareVolume(this.state.volume, this.state.muted);
+        if (hwApplied) {
+          this.startupVolumeApplied = true;
+          this.clearStartupVolumeTimer();
+        }
       }
       if (shouldResetQueue) {
         this.state.queue = [];
@@ -1960,6 +2034,7 @@ export class AudioController {
   }
 
   public shutdown(): void {
+    this.clearStartupVolumeTimer();
     this.stopMpvProcess();
     this.stopMetadataPoller();
     if (this.channelArtTimer) {
