@@ -84,6 +84,116 @@ function parseIcyTitle(
   return { artist: fallbackArtist, title: cleaned };
 }
 
+function extractIcyStreamTitle(metaBlock: string): string | null {
+  const cleaned = metaBlock.replace(/\0+$/g, '').trim();
+  if (!cleaned) return null;
+  const smartMatch = cleaned.match(/StreamTitle='([^]*?)';(?:[A-Za-z][A-Za-z0-9]*=|$)/i);
+  if (smartMatch && smartMatch[1] !== undefined) {
+    const val = smartMatch[1].trim();
+    return val || null;
+  }
+  const simpleMatch = cleaned.match(/StreamTitle='([^']*)'/i);
+  if (simpleMatch && simpleMatch[1] !== undefined) {
+    const val = simpleMatch[1].trim();
+    return val || null;
+  }
+  return null;
+}
+
+interface IcyProbeResult {
+  supported: boolean;
+  title: string | null;
+  error?: boolean;
+}
+
+async function probeIcyStreamTitle(
+  streamUrl: string,
+  timeoutMs = 5_000
+): Promise<IcyProbeResult> {
+  if (!streamUrl || !/^https?:\/\//i.test(streamUrl)) {
+    return { supported: false, title: null };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    const res = await fetch(streamUrl, {
+      signal: controller.signal,
+      cache: 'no-store',
+      headers: {
+        'Icy-MetaData': '1',
+        'User-Agent': 'BORIX/1.0',
+        'Cache-Control': 'no-cache',
+      },
+    });
+    if (!res.ok || !res.body) {
+      return { supported: true, title: null, error: true };
+    }
+    const metaintRaw = res.headers.get('icy-metaint');
+    const metaint = metaintRaw ? Number.parseInt(metaintRaw, 10) : 0;
+    if (!Number.isFinite(metaint) || metaint <= 0 || metaint > 1_048_576) {
+      try {
+        await res.body.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+      return { supported: false, title: null };
+    }
+
+    reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let neededBytes = metaint + 1;
+
+    while (totalBytes < neededBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      totalBytes += value.byteLength;
+      if (totalBytes >= metaint + 1 && neededBytes === metaint + 1) {
+        const merged = Buffer.concat(chunks);
+        const metaLen = merged[metaint] * 16;
+        neededBytes = metaint + 1 + metaLen;
+      }
+    }
+
+    if (totalBytes < metaint + 1) {
+      return { supported: true, title: null, error: true };
+    }
+
+    const buffer = Buffer.concat(chunks);
+    const metaLen = buffer[metaint] * 16;
+    if (metaLen === 0) {
+      return { supported: true, title: null };
+    }
+    if (buffer.length < metaint + 1 + metaLen) {
+      return { supported: true, title: null, error: true };
+    }
+    const metaStr = buffer.subarray(metaint + 1, metaint + 1 + metaLen).toString('utf8');
+    return {
+      supported: true,
+      title: extractIcyStreamTitle(metaStr),
+    };
+  } catch {
+    return { supported: true, title: null, error: true };
+  } finally {
+    clearTimeout(timer);
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+    }
+  }
+}
+
+const STREAM_SYNC_INTERVAL_MS = 30_000;
+const STREAM_MISMATCH_RETRY_MS = 3_500;
+const API_AHEAD_MAX_HOLD_MS = 90_000;
+const ICY_RECENT_GUARD_MS = 12_000;
+const MAX_MPV_CACHE_DELAY_MS = 5_000;
+
 const PREVIEW_SPOTIFY_TRACKS: Array<{
   id: string;
   title: string;
@@ -200,8 +310,16 @@ export class AudioController {
   private mpvProcess: ChildProcess | null = null;
   private mpvIpcSocket: net.Socket | null = null;
   private mpvIpcRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private mpvCacheDurationSec = 0;
+  private hasInitialStreamTitle = false;
+  private pendingIcyApplyTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamProbeInFlight = false;
+  private streamIcySupported: boolean | null = null;
   private lastIcyKey: string | null = null;
-  private lastIcyUpdate: { artist: string; title: string; at: number } | null = null;
+  private lastIcyUpdate: { artist: string; title: string; at: number; source: 'mpv' | 'probe' } | null = null;
+  private apiPendingTrack: { key: string; artist: string; title: string; firstSeenAt: number } | null = null;
+  private radioSessionSeq = 0;
   private metadataTimer: ReturnType<typeof setTimeout> | null = null;
   private metadataFetchSeq = 0;
   private rpActiveTrackKey: string | null = null;
@@ -460,6 +578,10 @@ export class AudioController {
       clearTimeout(this.mpvIpcRetryTimer);
       this.mpvIpcRetryTimer = null;
     }
+    if (this.pendingIcyApplyTimer) {
+      clearTimeout(this.pendingIcyApplyTimer);
+      this.pendingIcyApplyTimer = null;
+    }
     if (this.mpvIpcSocket) {
       try {
         this.mpvIpcSocket.removeAllListeners();
@@ -469,8 +591,25 @@ export class AudioController {
       }
       this.mpvIpcSocket = null;
     }
+    this.mpvCacheDurationSec = 0;
+  }
+
+  private clearStreamSyncState(): void {
+    this.radioSessionSeq += 1;
+    if (this.streamSyncTimer) {
+      clearTimeout(this.streamSyncTimer);
+      this.streamSyncTimer = null;
+    }
+    if (this.pendingIcyApplyTimer) {
+      clearTimeout(this.pendingIcyApplyTimer);
+      this.pendingIcyApplyTimer = null;
+    }
+    this.hasInitialStreamTitle = false;
+    this.streamIcySupported = null;
+    this.streamProbeInFlight = false;
     this.lastIcyKey = null;
     this.lastIcyUpdate = null;
+    this.apiPendingTrack = null;
   }
 
   private stopMpvProcess(): void {
@@ -492,8 +631,104 @@ export class AudioController {
       clearTimeout(this.metadataTimer);
       this.metadataTimer = null;
     }
+    this.clearStreamSyncState();
     this.rpActiveTrackKey = null;
     this.rpActiveDurationMs = null;
+  }
+
+  private scheduleNextStreamSync(delayMs: number, sessionSeq: number): void {
+    if (sessionSeq !== this.radioSessionSeq) return;
+    if (this.state.source !== 'radio' || this.state.status !== 'playing' || !this.state.streamUrl) {
+      return;
+    }
+    if (this.streamSyncTimer) {
+      clearTimeout(this.streamSyncTimer);
+    }
+    const clampedDelay = Math.max(2_000, Math.min(STREAM_SYNC_INTERVAL_MS, Math.round(delayMs)));
+    this.streamSyncTimer = setTimeout(() => {
+      this.streamSyncTimer = null;
+      void this.runStreamSyncProbe(sessionSeq);
+    }, clampedDelay);
+  }
+
+  private async runStreamSyncProbe(sessionSeq: number): Promise<void> {
+    if (sessionSeq !== this.radioSessionSeq) return;
+    if (this.state.source !== 'radio' || this.state.status !== 'playing') return;
+    const streamUrl = this.state.streamUrl;
+    const stationId = this.state.stationId;
+    if (!streamUrl || !stationId) return;
+
+    if (this.streamProbeInFlight) {
+      this.scheduleNextStreamSync(STREAM_MISMATCH_RETRY_MS, sessionSeq);
+      return;
+    }
+
+    // When mpv's IPC observer is actively connected and we are NOT verifying a mismatch,
+    // keep probing light (still re-check on the regular 30s cadence in case IPC went silent).
+    const station = store.getStationById(stationId);
+    if (!station) return;
+
+    this.streamProbeInFlight = true;
+    let nextDelayMs = STREAM_SYNC_INTERVAL_MS;
+    try {
+      const result = await probeIcyStreamTitle(streamUrl);
+      if (sessionSeq !== this.radioSessionSeq) return;
+      if (this.state.source !== 'radio' || this.state.status !== 'playing') return;
+
+      if (!result.supported) {
+        this.streamIcySupported = false;
+        // Re-check much less often if stream does not advertise icy-metaint
+        nextDelayMs = STREAM_SYNC_INTERVAL_MS;
+        return;
+      }
+
+      this.streamIcySupported = true;
+      if (result.error || !result.title) {
+        if (this.apiPendingTrack) {
+          nextDelayMs = STREAM_MISMATCH_RETRY_MS;
+        }
+        return;
+      }
+
+      // If mpv IPC is actively connected and already has a cache-delayed transition pending
+      // (so the new song flips right when it leaves the buffer), let mpv's timer apply it.
+      if (this.mpvIpcSocket && this.pendingIcyApplyTimer) {
+        return;
+      }
+
+      const mpvRecentlySynced = Boolean(
+        this.mpvIpcSocket &&
+          this.lastIcyUpdate?.source === 'mpv' &&
+          Date.now() - this.lastIcyUpdate.at < 300_000
+      );
+      const apiStuckLong = Boolean(
+        this.apiPendingTrack && Date.now() - this.apiPendingTrack.firstSeenAt > 15_000
+      );
+      if (mpvRecentlySynced && !apiStuckLong) {
+        // Give mpv's demuxer/output buffer priority over the upstream probe so
+        // track changes don't jump ahead of the audio leaving the speakers.
+        return;
+      }
+
+      this.applyStreamIcyTitle(result.title, 'probe');
+
+      // If the API was waiting ahead of the stream and the stream still hasn't switched,
+      // re-probe soon so we flip promptly once the track (or post-announcement music) starts.
+      if (this.apiPendingTrack) {
+        const parsed = parseIcyTitle(result.title, station.name);
+        const probeKey = parsed
+          ? `${normalizeTrackText(parsed.artist)}::${normalizeTrackText(parsed.title)}`
+          : '';
+        if (probeKey && probeKey !== this.apiPendingTrack.key) {
+          nextDelayMs = STREAM_MISMATCH_RETRY_MS;
+        } else {
+          this.apiPendingTrack = null;
+        }
+      }
+    } finally {
+      this.streamProbeInFlight = false;
+      this.scheduleNextStreamSync(nextDelayMs, sessionSeq);
+    }
   }
 
   private scheduleNextMetadataPoll(
@@ -509,7 +744,7 @@ export class AudioController {
     if (this.metadataTimer) {
       clearTimeout(this.metadataTimer);
     }
-    const clampedDelay = Math.max(1_500, Math.min(25_000, Math.round(delayMs)));
+    const clampedDelay = Math.max(2_500, Math.min(25_000, Math.round(delayMs)));
     this.metadataTimer = setTimeout(() => {
       this.metadataTimer = null;
       if (this.state.source === 'radio' && this.state.stationId === station.id && this.state.status === 'playing') {
@@ -518,7 +753,7 @@ export class AudioController {
     }, clampedDelay);
   }
 
-  private handleMpvIcyTitle(rawTitle: string): void {
+  private applyStreamIcyTitle(rawTitle: string, source: 'mpv' | 'probe'): void {
     if (this.state.source !== 'radio' || this.state.status !== 'playing' || !this.state.stationId) {
       return;
     }
@@ -529,9 +764,15 @@ export class AudioController {
     if (!parsed) return;
 
     const nextKey = `${normalizeTrackText(parsed.artist)}::${normalizeTrackText(parsed.title)}`;
-    if (this.lastIcyKey === nextKey) return;
+    const isRepeat = this.lastIcyKey === nextKey;
     this.lastIcyKey = nextKey;
-    this.lastIcyUpdate = { artist: parsed.artist, title: parsed.title, at: Date.now() };
+    this.lastIcyUpdate = { artist: parsed.artist, title: parsed.title, at: Date.now(), source };
+    this.streamIcySupported = true;
+    this.hasInitialStreamTitle = true;
+
+    if (this.apiPendingTrack && this.apiPendingTrack.key === nextKey) {
+      this.apiPendingTrack = null;
+    }
 
     const prevTrack = this.state.track;
     const isSameTrack = trackKeysMatch(
@@ -565,10 +806,46 @@ export class AudioController {
       this.emitState();
     }
 
-    // Trigger an immediate API refresh on Radio Paradise so artwork, album, duration, and queue sync
-    if (isRp) {
+    // Trigger an API refresh on Radio Paradise when the stream confirms a new song
+    // so artwork, album, duration, and queue sync without jumping ahead of the audio.
+    if (isRp && (!isRepeat || !isSameTrack)) {
       void this.fetchRadioParadiseMetadata(station, this.state.quality);
     }
+  }
+
+  private handleMpvIcyTitle(rawTitle: string): void {
+    if (this.state.source !== 'radio' || this.state.status !== 'playing' || !this.state.stationId) {
+      return;
+    }
+    const station = store.getStationById(this.state.stationId);
+    if (!station) return;
+
+    const parsed = parseIcyTitle(rawTitle, station.name);
+    if (!parsed) return;
+
+    // On initial tune-in, update immediately. For subsequent track changes while already playing,
+    // delay by mpv's demuxer cache duration so metadata flips as the audio actually hits the speakers.
+    if (this.pendingIcyApplyTimer) {
+      clearTimeout(this.pendingIcyApplyTimer);
+      this.pendingIcyApplyTimer = null;
+    }
+
+    const delayMs = this.hasInitialStreamTitle
+      ? Math.max(0, Math.min(MAX_MPV_CACHE_DELAY_MS, Math.round(this.mpvCacheDurationSec * 1000)))
+      : 0;
+
+    if (delayMs <= 150) {
+      this.applyStreamIcyTitle(rawTitle, 'mpv');
+      return;
+    }
+
+    const sessionSeq = this.radioSessionSeq;
+    this.pendingIcyApplyTimer = setTimeout(() => {
+      this.pendingIcyApplyTimer = null;
+      if (sessionSeq === this.radioSessionSeq) {
+        this.applyStreamIcyTitle(rawTitle, 'mpv');
+      }
+    }, delayMs);
   }
 
   private startMpvIpcObserver(child: ChildProcess, attempts = 0): void {
@@ -592,6 +869,7 @@ export class AudioController {
       }
       try {
         client.write(`${JSON.stringify({ command: ['observe_property', 1, 'metadata'] })}\n`);
+        client.write(`${JSON.stringify({ command: ['observe_property', 2, 'demuxer-cache-duration'] })}\n`);
       } catch {
         client.destroy();
       }
@@ -612,13 +890,22 @@ export class AudioController {
           const msg = JSON.parse(line) as {
             event?: string;
             name?: string;
-            data?: Record<string, unknown> | null;
+            data?: unknown;
           };
-          if (msg.event === 'property-change' && msg.name === 'metadata' && msg.data && typeof msg.data === 'object') {
+          if (msg.event === 'property-change' && msg.name === 'demuxer-cache-duration') {
+            const val = typeof msg.data === 'number' && Number.isFinite(msg.data) ? msg.data : 0;
+            this.mpvCacheDurationSec = Math.max(0, Math.min(10, val));
+          } else if (
+            msg.event === 'property-change' &&
+            msg.name === 'metadata' &&
+            msg.data &&
+            typeof msg.data === 'object'
+          ) {
+            const meta = msg.data as Record<string, unknown>;
             const icy =
-              (typeof msg.data['icy-title'] === 'string' && msg.data['icy-title']) ||
-              (typeof msg.data['StreamTitle'] === 'string' && msg.data['StreamTitle']) ||
-              (typeof msg.data['title'] === 'string' && msg.data['title']) ||
+              (typeof meta['icy-title'] === 'string' && meta['icy-title']) ||
+              (typeof meta['StreamTitle'] === 'string' && meta['StreamTitle']) ||
+              (typeof meta['title'] === 'string' && meta['title']) ||
               '';
             if (icy) {
               this.handleMpvIcyTitle(icy);
@@ -712,8 +999,8 @@ export class AudioController {
       '--input-ipc-server=/tmp/borix-mpv.sock',
       `--volume=${safeVolume}`,
       '--cache=yes',
-      '--demuxer-max-bytes=512KiB',
-      '--demuxer-readahead-secs=6',
+      '--demuxer-max-bytes=256KiB',
+      '--demuxer-readahead-secs=4',
     ];
 
     if (usePipeWire) {
@@ -800,16 +1087,50 @@ export class AudioController {
       const nextTitle = (data.title || 'Live Broadcast').trim();
       const nextTrackKey = `${normalizeTrackText(nextArtist)}::${normalizeTrackText(nextTitle)}`;
 
-      // If the audio stream's inline ICY metadata just announced a new song within the last 8s,
-      // don't revert Now Playing back to the previous song while Radio Paradise's web API catches up.
-      const recentIcy = this.lastIcyUpdate;
-      if (
-        recentIcy &&
-        Date.now() - recentIcy.at < 8_000 &&
-        !trackKeysMatch(recentIcy.artist, recentIcy.title, nextArtist, nextTitle)
-      ) {
-        nextPollMs = 1_500;
-        return;
+      // Keep the actual audio stream authoritative over Radio Paradise's scheduled web API clock.
+      // During host announcements, voiceovers, or buffer lead times, api/now_playing often switches
+      // to the next track before the stream itself does.
+      const streamIcy = this.lastIcyUpdate;
+      const nowMs = Date.now();
+      const apiDisagreesWithStream = Boolean(
+        streamIcy &&
+          !trackKeysMatch(streamIcy.artist, streamIcy.title, nextArtist, nextTitle)
+      );
+
+      if (apiDisagreesWithStream && streamIcy) {
+        // Case 1: Stream just switched very recently -> wait for the API to catch up.
+        if (nowMs - streamIcy.at < ICY_RECENT_GUARD_MS) {
+          nextPollMs = 2_500;
+          return;
+        }
+
+        // Case 2: Stream has been on the current song longer than 12s while API jumped ahead.
+        // Hold the current track until the stream itself confirms the switch (or safety cap expires).
+        if (!this.apiPendingTrack || this.apiPendingTrack.key !== nextTrackKey) {
+          this.apiPendingTrack = {
+            key: nextTrackKey,
+            artist: nextArtist,
+            title: nextTitle,
+            firstSeenAt: nowMs,
+          };
+        }
+
+        const holdElapsedMs = nowMs - this.apiPendingTrack.firstSeenAt;
+        if (this.streamIcySupported !== false && holdElapsedMs < API_AHEAD_MAX_HOLD_MS) {
+          // Promptly re-check the live stream when mpv IPC isn't actively feeding us
+          if (!this.mpvIpcSocket && !this.streamProbeInFlight) {
+            this.scheduleNextStreamSync(1_000, this.radioSessionSeq);
+          }
+          nextPollMs = 4_000;
+          return;
+        }
+
+        // Safety fallback: ICY metadata appears stuck for >90s, allow API to take over.
+        this.apiPendingTrack = null;
+        this.lastIcyKey = null;
+        this.lastIcyUpdate = null;
+      } else {
+        this.apiPendingTrack = null;
       }
 
       const rawCover = data.cover || data.cover_med;
@@ -852,12 +1173,16 @@ export class AudioController {
           ? Math.round(remainingSecRaw * 1000)
           : null;
 
-      // Schedule next poll right after the track's expected end (with a short cap for periodic drift correction)
+      // Schedule next API poll conservatively: when close to track end, cross-check the stream
+      // rather than racing ahead of host announcements or buffer lag.
       if (remainingMs !== null) {
-        if (remainingMs <= 3_000) {
-          nextPollMs = 2_000;
+        if (remainingMs <= 4_000) {
+          nextPollMs = 4_000;
+          if (!this.mpvIpcSocket && this.streamIcySupported !== false && !this.streamProbeInFlight) {
+            this.scheduleNextStreamSync(2_000, this.radioSessionSeq);
+          }
         } else {
-          nextPollMs = Math.min(20_000, remainingMs + 1_000);
+          nextPollMs = Math.min(20_000, remainingMs + 2_500);
         }
       }
 
@@ -1048,12 +1373,18 @@ export class AudioController {
     this.state.queue = [];
     this.state.history = [];
 
+    const sessionSeq = this.radioSessionSeq;
+
     if (station.rpChannel !== null && station.rpChannel !== undefined) {
       this.state.queueSourceNote = 'Loading Radio Paradise upcoming set...';
       void this.fetchRadioParadiseMetadata(station, quality);
+      // Probe the live stream shortly after start (so browser mode anchors to the stream too)
+      // and periodically every 30s to catch any drift or host-break delays.
+      this.scheduleNextStreamSync(this.state.driverMode === 'alsa' ? STREAM_SYNC_INTERVAL_MS : 2_000, sessionSeq);
     } else {
       this.state.queueSourceNote =
         'Live radio streams do not publish upcoming songs. Previously played tracks appear as metadata updates.';
+      this.scheduleNextStreamSync(this.state.driverMode === 'alsa' ? STREAM_SYNC_INTERVAL_MS : 2_000, sessionSeq);
     }
   }
 
