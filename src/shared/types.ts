@@ -343,6 +343,7 @@ export interface KioskConfig {
   showTopBar: boolean;
   showEq: boolean;
   showStationUrl: boolean;
+  showNextTrack: boolean;
 }
 
 export const DEFAULT_KIOSK_CONFIG: KioskConfig = {
@@ -350,6 +351,7 @@ export const DEFAULT_KIOSK_CONFIG: KioskConfig = {
   showTopBar: true,
   showEq: true,
   showStationUrl: false,
+  showNextTrack: false,
 };
 
 const VALID_KIOSK_STYLES: ReadonlySet<KioskStyle> = new Set([
@@ -378,6 +380,10 @@ export function normalizeKioskConfig(raw: unknown): KioskConfig {
       typeof obj.showStationUrl === 'boolean'
         ? obj.showStationUrl
         : DEFAULT_KIOSK_CONFIG.showStationUrl,
+    showNextTrack:
+      typeof obj.showNextTrack === 'boolean'
+        ? obj.showNextTrack
+        : DEFAULT_KIOSK_CONFIG.showNextTrack,
   };
 }
 

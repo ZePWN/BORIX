@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, ExternalLink, Globe, Monitor, SlidersHorizontal } from 'lucide-react';
+import { Check, Copy, ExternalLink, Globe, ListMusic, Monitor, SlidersHorizontal } from 'lucide-react';
 import type { KioskConfig, KioskStyle } from '../shared/types';
 import { borixApi } from '../lib/api';
 
@@ -346,7 +346,7 @@ export const KioskSettingsTab: React.FC<KioskSettingsTabProps> = ({
           </button>
         </div>
 
-        <div className="pt-4 flex items-center justify-between gap-4">
+        <div className="py-4 flex items-center justify-between gap-4">
           <div className="min-w-0 flex items-start gap-2.5">
             <Globe className="w-4 h-4 text-amber-700 dark:text-amber-400 mt-0.5 shrink-0" />
             <div>
@@ -378,6 +378,43 @@ export const KioskSettingsTab: React.FC<KioskSettingsTabProps> = ({
             <span
               className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
                 config.showStationUrl ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="pt-4 flex items-center justify-between gap-4">
+          <div className="min-w-0 flex items-start gap-2.5">
+            <ListMusic className="w-4 h-4 text-amber-700 dark:text-amber-400 mt-0.5 shrink-0" />
+            <div>
+              <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1EA]">
+                Show Next Track
+              </p>
+              <p className="text-xs text-[#6B6257] dark:text-[#A1978A] mt-0.5">
+                Displays a compact Up Next strip with thumbnail, song title, and artist below the progress bar whenever upcoming tracks are available.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={config.showNextTrack}
+            disabled={saving}
+            onClick={() =>
+              void applyPatch(
+                { showNextTrack: !config.showNextTrack },
+                !config.showNextTrack
+                  ? 'Next track shown on kiosk.'
+                  : 'Next track hidden on kiosk.'
+              )
+            }
+            className={`relative w-11 h-6 rounded-full transition-colors shrink-0 cursor-pointer disabled:opacity-60 ${
+              config.showNextTrack ? 'bg-amber-600 dark:bg-amber-500' : 'bg-[#D5CEC1] dark:bg-[#3A332B]'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                config.showNextTrack ? 'translate-x-5' : 'translate-x-0'
               }`}
             />
           </button>

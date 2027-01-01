@@ -177,12 +177,32 @@ function getAuthStatus(
   };
 }
 
-function sanitizeReadOnlyState(state: PlaybackState): PlaybackState {
+function sanitizeReadOnlyState(
+  state: PlaybackState,
+  includeNextTrack = false
+): PlaybackState {
+  let sanitizedQueue: PlaybackState['queue'] = [];
+  if (includeNextTrack && Array.isArray(state.queue) && state.queue.length > 0) {
+    const next = state.queue[0];
+    if (next && typeof next.title === 'string' && next.title.trim() && typeof next.artist === 'string' && next.artist.trim()) {
+      sanitizedQueue = [
+        {
+          id: next.id,
+          title: next.title,
+          artist: next.artist,
+          coverUrl:
+            typeof next.coverUrl === 'string' && next.coverUrl.startsWith('https://')
+              ? next.coverUrl
+              : undefined,
+        },
+      ];
+    }
+  }
   return {
     ...state,
     streamUrl: null,
     activeAlsaDevice: 'protected',
-    queue: [],
+    queue: sanitizedQueue,
     history: [],
     queueSourceNote: null,
     channelArt: {},
@@ -332,15 +352,16 @@ async function startServer(): Promise<void> {
     if (isReadOnlyViewer) {
       const currentState = audioController.getState();
       const rawSettings = store.getSettings();
+      const kioskConfig = store.getKioskConfig();
       res.json({
-        state: sanitizeReadOnlyState(currentState),
+        state: sanitizeReadOnlyState(currentState, kioskConfig.showNextTrack),
         stations: sanitizeActiveStationOnly(store.getStations(), currentState.stationId),
         spotifyPlaylists: [],
         settings: {
           ...rawSettings,
           customAlsaDevice: '',
         },
-        kioskConfig: store.getKioskConfig(),
+        kioskConfig,
         auth,
         soloist: { ...soloist, wsUrl: 'local' },
         spotifyOAuth: { configured: spotifyOAuth.configured, connected: false },
@@ -389,10 +410,16 @@ async function startServer(): Promise<void> {
     if (typeof body.showStationUrl === 'boolean') {
       patch.showStationUrl = body.showStationUrl;
     }
+    if (typeof body.showNextTrack === 'boolean') {
+      patch.showNextTrack = body.showNextTrack;
+    }
 
     const updated =
       Object.keys(patch).length > 0 ? store.updateKioskConfig(patch) : current;
     audioController.broadcast('kioskConfig', updated);
+    if (updated.showNextTrack !== current.showNextTrack) {
+      audioController.broadcast('state', audioController.getState());
+    }
     res.json({ kioskConfig: updated });
   });
 
@@ -425,10 +452,11 @@ async function startServer(): Promise<void> {
 
     if (isReadOnlyViewer) {
       const currentState = audioController.getState();
-      sendEvent('state', sanitizeReadOnlyState(currentState));
+      const kioskConfig = store.getKioskConfig();
+      sendEvent('state', sanitizeReadOnlyState(currentState, kioskConfig.showNextTrack));
       sendEvent('stations', sanitizeActiveStationOnly(store.getStations(), currentState.stationId));
       sendEvent('scheduleStatus', scheduleEngine.getStatus());
-      sendEvent('kioskConfig', store.getKioskConfig());
+      sendEvent('kioskConfig', kioskConfig);
     } else {
       sendEvent('state', audioController.getState());
       sendEvent('stations', store.getStations());
@@ -458,7 +486,8 @@ async function startServer(): Promise<void> {
       if (isReadOnlyViewer) {
         if (eventName === 'state') {
           const nextState = payload as PlaybackState;
-          sendEvent('state', sanitizeReadOnlyState(nextState));
+          const includeNextTrack = store.getKioskConfig().showNextTrack;
+          sendEvent('state', sanitizeReadOnlyState(nextState, includeNextTrack));
           sendEvent('stations', sanitizeActiveStationOnly(store.getStations(), nextState.stationId));
         } else if (eventName === 'stations') {
           const activeId = audioController.getState().stationId;

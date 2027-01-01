@@ -28,6 +28,7 @@ export const KioskView: React.FC<KioskViewProps> = ({
   config,
 }) => {
   const [artworkFailed, setArtworkFailed] = useState<string | null>(null);
+  const [nextArtworkFailed, setNextArtworkFailed] = useState<string | null>(null);
 
   const activeStation = useMemo(
     () => stations.find((s) => s.id === state.stationId) ?? null,
@@ -80,9 +81,30 @@ export const KioskView: React.FC<KioskViewProps> = ({
   const clampedVolume = Math.max(0, Math.min(100, Math.round(state.volume)));
   const activeSegments = state.muted ? 0 : Math.round((clampedVolume / 100) * VOLUME_SEGMENTS);
 
+  const nextTrack = useMemo(() => {
+    if (!config.showNextTrack) return null;
+    if (state.source === 'idle' || state.status === 'stopped') return null;
+    const candidate = state.queue[0];
+    if (!candidate || !candidate.title?.trim() || !candidate.artist?.trim()) {
+      return null;
+    }
+    return candidate;
+  }, [config.showNextTrack, state.source, state.status, state.queue]);
+
+  const nextCoverUrl =
+    nextTrack?.coverUrl && nextArtworkFailed !== nextTrack.coverUrl
+      ? nextTrack.coverUrl
+      : FALLBACK_ARTWORK;
+
   const handleArtError = () => {
     if (state.track?.coverUrl && artworkFailed !== state.track.coverUrl) {
       setArtworkFailed(state.track.coverUrl);
+    }
+  };
+
+  const handleNextArtError = () => {
+    if (nextTrack?.coverUrl && nextArtworkFailed !== nextTrack.coverUrl) {
+      setNextArtworkFailed(nextTrack.coverUrl);
     }
   };
 
@@ -105,6 +127,113 @@ export const KioskView: React.FC<KioskViewProps> = ({
           aria-hidden="true"
         />
         <span>{stationUrlText}</span>
+      </div>
+    );
+  };
+
+  const renderNextTrackStrip = (variant: 'faceplate' | 'kenburns' | 'adaptive') => {
+    if (!nextTrack) return null;
+
+    if (variant === 'faceplate') {
+      return (
+        <div
+          aria-label="Up Next"
+          className="rounded-lg border border-[#2D2722] bg-[#0B0A09] px-4 py-3 shadow-[inset_0_2px_10px_rgba(0,0,0,0.8)] lg:rounded-none lg:border-0 lg:border-t lg:border-white/10 lg:bg-transparent lg:shadow-none lg:px-6 lg:py-3 flex items-center gap-3.5 transition-opacity duration-200"
+        >
+          <div className="w-10 h-10 shrink-0 rounded-md overflow-hidden border border-white/12 bg-[#141210]">
+            <img
+              src={nextCoverUrl}
+              alt={`${nextTrack.title} by ${nextTrack.artist}`}
+              referrerPolicy="no-referrer"
+              onError={handleNextArtError}
+              className="w-full h-full object-cover"
+            />
+          </div>
+          <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-baseline sm:gap-2.5">
+            <span className="text-xs font-mono font-medium text-[#F4D57D]/85 whitespace-nowrap shrink-0">
+              Up Next
+            </span>
+            <div className="min-w-0 flex items-baseline gap-2 truncate">
+              <span className="text-sm font-semibold text-[#F5F1EA] truncate">
+                {nextTrack.title}
+              </span>
+              <span aria-hidden="true" className="text-white/25 shrink-0">
+                ·
+              </span>
+              <span className="text-xs text-[#B5ACA0] truncate">
+                {nextTrack.artist}
+              </span>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (variant === 'kenburns') {
+      return (
+        <div
+          aria-label="Up Next"
+          className="rounded-xl border border-white/12 bg-[#0B0A09]/70 backdrop-blur-md px-4 py-3 shadow-[0_8px_28px_rgba(0,0,0,0.45)] flex items-center gap-3.5 transition-opacity duration-200"
+        >
+          <div className="w-10 h-10 shrink-0 rounded-md overflow-hidden border border-white/15 bg-[#141210]">
+            <img
+              src={nextCoverUrl}
+              alt={`${nextTrack.title} by ${nextTrack.artist}`}
+              referrerPolicy="no-referrer"
+              onError={handleNextArtError}
+              className="w-full h-full object-cover"
+            />
+          </div>
+          <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-baseline sm:gap-2.5">
+            <span className="text-xs font-mono font-medium text-[#F4D57D] whitespace-nowrap shrink-0">
+              Up Next
+            </span>
+            <div className="min-w-0 flex items-baseline gap-2 truncate">
+              <span className="text-sm font-semibold text-[#F5F1EA] truncate">
+                {nextTrack.title}
+              </span>
+              <span aria-hidden="true" className="text-white/30 shrink-0">
+                ·
+              </span>
+              <span className="text-xs text-[#DCD2C4]/90 truncate">
+                {nextTrack.artist}
+              </span>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        aria-label="Up Next"
+        className="w-full max-w-xl mx-auto lg:mx-0 pt-3.5 border-t border-[#DFD8CA] dark:border-[#2E2924] flex items-center gap-3.5 text-left transition-opacity duration-200"
+      >
+        <div className="w-10 h-10 shrink-0 rounded-md overflow-hidden border border-[#DFD8CA] dark:border-[#2E2924] bg-[#EAE4D8] dark:bg-[#0B0A09]">
+          <img
+            src={nextCoverUrl}
+            alt={`${nextTrack.title} by ${nextTrack.artist}`}
+            referrerPolicy="no-referrer"
+            onError={handleNextArtError}
+            className="w-full h-full object-cover"
+          />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-mono font-medium text-amber-700 dark:text-[#F4D57D]">
+            Up Next
+          </div>
+          <div className="min-w-0 flex items-baseline gap-2 truncate mt-0.5">
+            <span className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F1EA] truncate">
+              {nextTrack.title}
+            </span>
+            <span aria-hidden="true" className="text-[#9A9082] dark:text-white/25 shrink-0">
+              ·
+            </span>
+            <span className="text-xs text-[#575047] dark:text-[#B5ACA0] truncate">
+              {nextTrack.artist}
+            </span>
+          </div>
+        </div>
       </div>
     );
   };
@@ -225,6 +354,8 @@ export const KioskView: React.FC<KioskViewProps> = ({
             serverUpdatedAt={state.updatedAt}
             isRadioParadise={isRadioParadise}
           />
+
+          {renderNextTrackStrip('kenburns')}
         </main>
       </div>
     );
@@ -304,6 +435,8 @@ export const KioskView: React.FC<KioskViewProps> = ({
                   isRadioParadise={isRadioParadise}
                 />
               </div>
+
+              {renderNextTrackStrip('adaptive')}
             </div>
           </div>
         </main>
@@ -416,6 +549,8 @@ export const KioskView: React.FC<KioskViewProps> = ({
                   isRadioParadise={isRadioParadise}
                 />
               </div>
+
+              {renderNextTrackStrip('adaptive')}
             </div>
           </div>
         </main>
@@ -527,6 +662,8 @@ export const KioskView: React.FC<KioskViewProps> = ({
               isRadioParadise={isRadioParadise}
               embedded
             />
+
+            {renderNextTrackStrip('faceplate')}
           </div>
 
           {/* Read-Only Volume Level Meter */}
