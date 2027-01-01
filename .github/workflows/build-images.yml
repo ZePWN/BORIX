@@ -149,7 +149,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - name: Build zero-compile bare-metal bundle (Alpine / Debian, ARMv7 / ARM64 / AMD64)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
