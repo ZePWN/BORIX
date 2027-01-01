@@ -37,6 +37,7 @@ import { SecurityDevicesPanel } from './SecurityDevicesPanel';
 import { UserPinsPanel } from './UserPinsPanel';
 import { SchedulesTab } from './SchedulesTab';
 import { KioskSettingsTab } from './KioskSettingsTab';
+import { SpotifyCredentialsCard } from './SpotifyCredentialsCard';
 
 interface BackOfficeViewProps {
   auth: AdminAuthStatus;
@@ -180,7 +181,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   }, []);
 
   const refreshSpotifyOAuthStatus = useCallback(async () => {
-    if (!adminToken) return;
     try {
       const next = await borixApi.getSpotifyOAuthStatus(adminToken);
       onSpotifyOAuthChanged(next);
@@ -217,7 +217,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   }, [onNotify, refreshSpotifyOAuthStatus, stopSpotifyPolling]);
 
   const handleConnectSpotify = async () => {
-    if (!adminToken) return;
     setSpotifyOauthError(null);
     setSpotifyConnecting(true);
     try {
@@ -245,7 +244,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   };
 
   const handleDisconnectSpotify = async () => {
-    if (!adminToken) return;
     setSpotifyOauthError(null);
     setSpotifyDisconnecting(true);
     try {
@@ -1087,9 +1085,16 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         </div>
       )}
 
-      {/* TAB 1B: Spotify Account Connection & Curated Soloist Playlist Presets */}
+      {/* TAB 1B: Spotify API Credentials, Account Connection & Curated Soloist Playlist Presets */}
       {activeTab === 'spotify' && (
         <div className="space-y-6">
+          {/* Spotify Developer API Credentials (Admin Only, overrides .env) */}
+          <SpotifyCredentialsCard
+            adminToken={adminToken}
+            onSpotifyOAuthChanged={onSpotifyOAuthChanged}
+            onNotify={onNotify}
+          />
+
           {/* Permanent Spotify Account Connection (Admin Only) */}
           <section className="rounded-xl border border-[#DFD8CA] dark:border-[#2E2924] bg-white dark:bg-[#1C1916] p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#EAE4D8] dark:border-[#2A2520]">
@@ -1159,7 +1164,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                 <>
                   <span aria-hidden="true">·</span>
                   <span>
-                    Configure SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in Settings &gt; Secrets (or your Raspberry Pi .env)
+                    Save your Spotify Client ID and Client Secret in the card above (or configure them in your server .env) to connect
                   </span>
                 </>
               )}

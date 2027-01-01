@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
-import type { SpotifyOAuthStatus, SpotifyWebPlaylist } from '../src/shared/types.ts';
+import type {
+  SpotifyCredentialSource,
+  SpotifyOAuthConfigPublic,
+  SpotifyOAuthStatus,
+  SpotifyRedirectSource,
+  SpotifyWebPlaylist,
+} from '../src/shared/types.ts';
 import { store } from './store.ts';
 import { decryptSecret, encryptSecret } from './totp.ts';
 
@@ -50,23 +56,162 @@ export function getExpectedOrigin(): string {
   return new URL(getAppUrl()).origin;
 }
 
+export function validateAndNormalizeRedirectUrl(
+  raw: string
+): { ok: true; redirectUrl: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, redirectUrl: '' };
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, error: 'Redirect URL is too long (max 512 characters).' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: 'Enter a valid http:// or https:// Redirect URL (e.g. https://borix.local/auth/callback).',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Redirect URL must start with http:// or https://.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Redirect URL cannot contain embedded credentials.' };
+  }
+  if (parsed.hash) {
+    return { ok: false, error: 'Redirect URL cannot contain a URL fragment (#).' };
+  }
+  if (parsed.search) {
+    return { ok: false, error: 'Redirect URL cannot contain query parameters.' };
+  }
+  if (parsed.pathname === '/' || parsed.pathname === '') {
+    parsed.pathname = '/auth/callback';
+  } else {
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+  }
+  return { ok: true, redirectUrl: parsed.toString() };
+}
+
+export interface EffectiveSpotifyCredentials {
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+  fallbackRedirectUri: string;
+  backofficeClientId: string;
+  hasBackofficeClientSecret: boolean;
+  backofficeRedirectUrl: string;
+  clientIdSource: SpotifyCredentialSource;
+  clientSecretSource: SpotifyCredentialSource;
+  redirectUrlSource: SpotifyRedirectSource;
+  updatedAt?: string;
+}
+
+export function getEffectiveSpotifyCredentials(
+  callbackPath = '/auth/callback'
+): EffectiveSpotifyCredentials {
+  const stored = store.getSpotifyOAuthConfig();
+  const envClientId = process.env['SPOTIFY_CLIENT_ID']?.trim() || '';
+  const envClientSecret = process.env['SPOTIFY_CLIENT_SECRET']?.trim() || '';
+  const envAppUrl = process.env['APP_URL']?.trim() || '';
+  const fallbackRedirectUri = `${getAppUrl()}${callbackPath}`;
+
+  const backofficeClientId = stored?.clientId?.trim() || '';
+  const decryptedStoredSecret = stored?.clientSecretEnc
+    ? decryptSecret(stored.clientSecretEnc)?.trim() || ''
+    : '';
+  const hasBackofficeClientSecret = Boolean(decryptedStoredSecret);
+
+  let backofficeRedirectUrl = '';
+  if (stored?.redirectUrl?.trim()) {
+    const validated = validateAndNormalizeRedirectUrl(stored.redirectUrl);
+    if (validated.ok && validated.redirectUrl) {
+      backofficeRedirectUrl = validated.redirectUrl;
+    }
+  }
+
+  const clientId = backofficeClientId || envClientId;
+  const clientSecret = decryptedStoredSecret || envClientSecret;
+  const redirectUri =
+    callbackPath === '/auth/callback' && backofficeRedirectUrl
+      ? backofficeRedirectUrl
+      : fallbackRedirectUri;
+
+  const clientIdSource: SpotifyCredentialSource = backofficeClientId
+    ? 'backoffice'
+    : envClientId
+      ? 'env'
+      : 'none';
+  const clientSecretSource: SpotifyCredentialSource = hasBackofficeClientSecret
+    ? 'backoffice'
+    : envClientSecret
+      ? 'env'
+      : 'none';
+  const redirectUrlSource: SpotifyRedirectSource = backofficeRedirectUrl
+    ? 'backoffice'
+    : envAppUrl
+      ? 'env'
+      : 'default';
+
+  return {
+    clientId,
+    clientSecret,
+    redirectUri,
+    fallbackRedirectUri,
+    backofficeClientId,
+    hasBackofficeClientSecret,
+    backofficeRedirectUrl,
+    clientIdSource,
+    clientSecretSource,
+    redirectUrlSource,
+    updatedAt: stored?.updatedAt,
+  };
+}
+
+export function getSpotifyOAuthConfigPublic(): SpotifyOAuthConfigPublic {
+  const creds = getEffectiveSpotifyCredentials('/auth/callback');
+  return {
+    clientId: creds.clientId,
+    backofficeClientId: creds.backofficeClientId,
+    clientIdSource: creds.clientIdSource,
+    hasClientSecret: Boolean(creds.clientSecret),
+    hasBackofficeClientSecret: creds.hasBackofficeClientSecret,
+    clientSecretSource: creds.clientSecretSource,
+    redirectUrl: creds.backofficeRedirectUrl,
+    effectiveRedirectUri: creds.redirectUri,
+    fallbackRedirectUri: creds.fallbackRedirectUri,
+    redirectUrlSource: creds.redirectUrlSource,
+    configured: Boolean(creds.clientId && creds.clientSecret),
+    hasBackofficeOverrides: Boolean(
+      creds.backofficeClientId || creds.hasBackofficeClientSecret || creds.backofficeRedirectUrl
+    ),
+    updatedAt: creds.updatedAt,
+  };
+}
+
 export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
   if (!originHeader) return false;
   try {
-    return originHeader === getExpectedOrigin();
+    if (originHeader === getExpectedOrigin()) return true;
+    const creds = getEffectiveSpotifyCredentials('/auth/callback');
+    if (creds.backofficeRedirectUrl) {
+      return originHeader === new URL(creds.backofficeRedirectUrl).origin;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
 export function getRedirectUri(callbackPath = '/auth/callback'): string {
-  return `${getAppUrl()}${callbackPath}`;
+  return getEffectiveSpotifyCredentials(callbackPath).redirectUri;
 }
 
 export function isSpotifyOAuthConfigured(): boolean {
-  return Boolean(
-    process.env['SPOTIFY_CLIENT_ID']?.trim() && process.env['SPOTIFY_CLIENT_SECRET']?.trim()
-  );
+  const creds = getEffectiveSpotifyCredentials('/auth/callback');
+  return Boolean(creds.clientId && creds.clientSecret);
 }
 
 function sha256Hex(value: string): string {
@@ -199,8 +344,7 @@ export function getSpotifyOAuthStatus(_sessionId?: string): SpotifyOAuthStatus {
 }
 
 export function getSpotifyBasicAuthHeader(): string {
-  const clientId = process.env['SPOTIFY_CLIENT_ID']?.trim() || '';
-  const clientSecret = process.env['SPOTIFY_CLIENT_SECRET']?.trim() || '';
+  const { clientId, clientSecret } = getEffectiveSpotifyCredentials('/auth/callback');
   const encoded = Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64');
   return `Basic ${encoded}`;
 }

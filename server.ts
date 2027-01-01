@@ -78,8 +78,10 @@ import {
   fetchSpotifyProfile,
   fetchSpotifyQueueViaWebApi,
   fetchUserSpotifyPlaylists,
+  getEffectiveSpotifyCredentials,
   getRedirectUri,
   getSpotifyBasicAuthHeader,
+  getSpotifyOAuthConfigPublic,
   getSpotifyOAuthStatus,
   hasConnectedSpotifyAccount,
   isSpotifyOAuthConfigured,
@@ -89,6 +91,7 @@ import {
   saveSpotifySession,
   setSpotifyShuffleViaWebApi,
   setSpotifyVolumeViaWebApi,
+  validateAndNormalizeRedirectUrl,
 } from './server/spotifyOAuth.ts';
 import { isValidIanaTimezone, store, type StoredTrustedDevice } from './server/store.ts';
 import {
@@ -958,13 +961,109 @@ async function startServer(): Promise<void> {
   });
 
   // ---------------------------------------------------------------------------
-  // Spotify OAuth 2.0 (Popup Flow for Browsing & Playing User Playlists)
+  // Spotify OAuth 2.0 (Admin Credential Overrides + Popup Flow)
   // ---------------------------------------------------------------------------
+  app.get('/api/spotify/oauth/config', requireAdminAuth, (_req: Request, res: Response) => {
+    res.json({
+      config: getSpotifyOAuthConfigPublic(),
+      spotifyOAuth: getSpotifyOAuthStatus(),
+    });
+  });
+
+  app.put('/api/spotify/oauth/config', requireAdminAuth, (req: Request, res: Response) => {
+    if (!isTrustedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    const existing = store.getSpotifyOAuthConfig();
+    const rawClientId = req.body?.clientId;
+    const rawClientSecret = req.body?.clientSecret;
+    const rawRedirectUrl = req.body?.redirectUrl;
+    const clearClientSecret = req.body?.clearClientSecret === true;
+
+    let nextClientId = existing?.clientId ?? '';
+    if (typeof rawClientId === 'string') {
+      const trimmedId = rawClientId.trim();
+      if (trimmedId.length > 128) {
+        res.status(400).json({ error: 'Spotify Client ID is too long (max 128 characters).' });
+        return;
+      }
+      if (trimmedId.length > 0 && /[\s\u0000-\u001f]/.test(trimmedId)) {
+        res.status(400).json({ error: 'Spotify Client ID cannot contain spaces or control characters.' });
+        return;
+      }
+      nextClientId = trimmedId;
+    }
+
+    let nextClientSecretEnc = existing?.clientSecretEnc ?? null;
+    if (clearClientSecret) {
+      nextClientSecretEnc = null;
+    } else if (typeof rawClientSecret === 'string') {
+      const trimmedSecret = rawClientSecret.trim();
+      if (trimmedSecret.length > 0) {
+        if (trimmedSecret.length > 256) {
+          res.status(400).json({ error: 'Spotify Client Secret is too long (max 256 characters).' });
+          return;
+        }
+        if (/[\s\u0000-\u001f]/.test(trimmedSecret)) {
+          res.status(400).json({
+            error: 'Spotify Client Secret cannot contain spaces or control characters.',
+          });
+          return;
+        }
+        nextClientSecretEnc = encryptSecret(trimmedSecret);
+      }
+    }
+
+    let nextRedirectUrl = existing?.redirectUrl ?? '';
+    if (typeof rawRedirectUrl === 'string') {
+      const validation = validateAndNormalizeRedirectUrl(rawRedirectUrl);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+      nextRedirectUrl = validation.redirectUrl;
+    }
+
+    store.setSpotifyOAuthConfig({
+      clientId: nextClientId,
+      clientSecretEnc: nextClientSecretEnc,
+      redirectUrl: nextRedirectUrl,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const nextStatus = getSpotifyOAuthStatus();
+    audioController.broadcast('spotifyOAuth', nextStatus);
+    res.json({
+      ok: true,
+      config: getSpotifyOAuthConfigPublic(),
+      spotifyOAuth: nextStatus,
+    });
+  });
+
+  app.delete('/api/spotify/oauth/config', requireAdminAuth, (req: Request, res: Response) => {
+    if (!isTrustedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+
+    store.clearSpotifyOAuthConfig();
+    const nextStatus = getSpotifyOAuthStatus();
+    audioController.broadcast('spotifyOAuth', nextStatus);
+    res.json({
+      ok: true,
+      config: getSpotifyOAuthConfigPublic(),
+      spotifyOAuth: nextStatus,
+    });
+  });
+
   app.get('/api/spotify/oauth/url', requireAdminAuth, (_req: Request, res: Response) => {
-    const clientId = process.env['SPOTIFY_CLIENT_ID']?.trim();
-    if (!clientId || !isSpotifyOAuthConfigured()) {
-      res.status(500).json({
-        error: 'SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET are not configured in Settings > Secrets.',
+    const creds = getEffectiveSpotifyCredentials('/auth/callback');
+    if (!creds.clientId || !creds.clientSecret || !isSpotifyOAuthConfigured()) {
+      res.status(400).json({
+        error:
+          'Spotify Client ID and Client Secret are not configured. Enter them in Back-Office > Spotify or in your server .env file.',
       });
       return;
     }
@@ -976,8 +1075,8 @@ async function startServer(): Promise<void> {
     });
 
     const params = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: getRedirectUri('/auth/callback'),
+      client_id: creds.clientId,
+      redirect_uri: creds.redirectUri,
       response_type: 'code',
       scope: SPOTIFY_SCOPES,
       state,
@@ -1952,24 +2051,29 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const secret = generateTotpSecret();
-    store.setPendingTotpSecret(encryptSecret(secret));
-    const otpauthUri = buildOtpAuthUri(account.username, secret, 'BORIX');
-    const qrDataUrl = await QRCode.toDataURL(otpauthUri, {
-      errorCorrectionLevel: 'M',
-      margin: 2,
-      width: 220,
-      color: {
-        dark: '#1C1917',
-        light: '#FFFFFF',
-      },
-    });
+    try {
+      const secret = generateTotpSecret();
+      store.setPendingTotpSecret(encryptSecret(secret));
+      const otpauthUri = buildOtpAuthUri(account.username, secret, 'BORIX');
+      const qrDataUrl = await QRCode.toDataURL(otpauthUri, {
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 220,
+        color: {
+          dark: '#1C1917',
+          light: '#FFFFFF',
+        },
+      });
 
-    res.json({
-      qrDataUrl,
-      manualSecret: secret,
-      otpauthUri,
-    });
+      res.json({
+        qrDataUrl,
+        manualSecret: secret,
+        otpauthUri,
+      });
+    } catch (err) {
+      console.error('[BORIX] 2FA QR enrollment failed:', err);
+      res.status(500).json({ error: 'Could not generate authenticator QR code. Please try again.' });
+    }
   });
 
   app.post('/api/auth/2fa/verify-setup', requireAdminOrPending2fa, (req: Request, res: Response) => {

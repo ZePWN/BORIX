@@ -66,6 +66,13 @@ export interface StoredSpotifyAccount {
   updatedAt: string;
 }
 
+export interface StoredSpotifyOAuthConfig {
+  clientId: string;
+  clientSecretEnc: string | null;
+  redirectUrl: string;
+  updatedAt: string;
+}
+
 export interface StoredListenerSession {
   id: string;
   tokenHash: string;
@@ -87,6 +94,7 @@ interface PersistedConfig {
   listenerSessions?: StoredListenerSession[];
   userPins: StoredUserPin[];
   trustedDevices: StoredTrustedDevice[];
+  spotifyOAuthConfig?: StoredSpotifyOAuthConfig | null;
   spotifyAccount: StoredSpotifyAccount | null;
   spotifyPlaylists: SpotifyPlaylistPreset[];
   reshuffleQuota?: {
@@ -388,6 +396,28 @@ class BorixStore {
                   typeof d.tokenHash === 'string'
               )
             : [],
+          spotifyOAuthConfig:
+            parsed.spotifyOAuthConfig && typeof parsed.spotifyOAuthConfig === 'object'
+              ? {
+                  clientId:
+                    typeof parsed.spotifyOAuthConfig.clientId === 'string'
+                      ? parsed.spotifyOAuthConfig.clientId.trim()
+                      : '',
+                  clientSecretEnc:
+                    typeof parsed.spotifyOAuthConfig.clientSecretEnc === 'string' &&
+                    parsed.spotifyOAuthConfig.clientSecretEnc.length > 0
+                      ? parsed.spotifyOAuthConfig.clientSecretEnc
+                      : null,
+                  redirectUrl:
+                    typeof parsed.spotifyOAuthConfig.redirectUrl === 'string'
+                      ? parsed.spotifyOAuthConfig.redirectUrl.trim()
+                      : '',
+                  updatedAt:
+                    typeof parsed.spotifyOAuthConfig.updatedAt === 'string'
+                      ? parsed.spotifyOAuthConfig.updatedAt
+                      : new Date().toISOString(),
+                }
+              : null,
           spotifyAccount,
           spotifyPlaylists: Array.isArray(parsed.spotifyPlaylists)
             ? parsed.spotifyPlaylists
@@ -511,6 +541,7 @@ class BorixStore {
       listenerSessions: [],
       userPins: [],
       trustedDevices: [],
+      spotifyOAuthConfig: null,
       spotifyAccount: null,
       spotifyPlaylists: [],
       reshuffleQuota: { used: 0, windowStartedAt: null },
@@ -936,6 +967,40 @@ class BorixStore {
     };
     this.saveConfig(this.config);
     return true;
+  }
+
+  // Back-Office Spotify Developer App Credentials (overrides .env; Client Secret encrypted at rest)
+  public getSpotifyOAuthConfig(): StoredSpotifyOAuthConfig | null {
+    return this.config.spotifyOAuthConfig ? { ...this.config.spotifyOAuthConfig } : null;
+  }
+
+  public setSpotifyOAuthConfig(config: StoredSpotifyOAuthConfig | null): void {
+    const normalized =
+      config &&
+      (config.clientId.trim().length > 0 ||
+        Boolean(config.clientSecretEnc) ||
+        config.redirectUrl.trim().length > 0)
+        ? {
+            clientId: config.clientId.trim(),
+            clientSecretEnc: config.clientSecretEnc || null,
+            redirectUrl: config.redirectUrl.trim(),
+            updatedAt: config.updatedAt || new Date().toISOString(),
+          }
+        : null;
+    this.config = {
+      ...this.config,
+      spotifyOAuthConfig: normalized,
+    };
+    this.saveConfig(this.config);
+  }
+
+  public clearSpotifyOAuthConfig(): void {
+    if (!this.config.spotifyOAuthConfig) return;
+    this.config = {
+      ...this.config,
+      spotifyOAuthConfig: null,
+    };
+    this.saveConfig(this.config);
   }
 
   // Persistent Encrypted Spotify OAuth Account (shared across all signed-in devices)

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, KeyRound, ShieldCheck, Smartphone, X } from 'lucide-react';
 import type { AdminAuthStatus } from '../shared/types';
 import { borixApi } from '../lib/api';
@@ -58,9 +58,18 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [enrollRetryNonce, setEnrollRetryNonce] = useState(0);
+  const wasOpenRef = useRef(false);
 
+  // Reset modal state only when opening (not mid-flow when auth/pendingToken updates)
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     setError(null);
     setPassword('');
     setConfirmPassword('');
@@ -71,6 +80,8 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
     setCompletedResult(null);
     setQrDataUrl(null);
     setManualSecret(null);
+    setEnrollLoading(false);
+    setEnrollRetryNonce(0);
     setUsername('');
     const nextPending = initialPendingToken;
     setPendingToken(nextPending);
@@ -83,14 +94,17 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
     }
   }, [open, auth.requiresAdminSetup, auth.pending2faSetup, initialPendingToken]);
 
-  // Auto-load QR code when entering mandatory 2FA setup step
+  const canEnroll2fa = Boolean(pendingToken || auth.pending2faSetup);
+
+  // Auto-load QR code when entering mandatory 2FA setup step.
+  // Intentionally omits enrollLoading from deps so setEnrollLoading(true) never cancels the in-flight request.
   useEffect(() => {
-    if (!open || step !== 'setup_2fa' || !pendingToken || qrDataUrl || enrollLoading) return;
+    if (!open || step !== 'setup_2fa' || !canEnroll2fa || qrDataUrl) return;
     let cancelled = false;
     setEnrollLoading(true);
     setError(null);
     borixApi
-      .startTotpEnrollment(pendingToken)
+      .startTotpEnrollment(pendingToken ?? undefined)
       .then((res) => {
         if (cancelled) return;
         setQrDataUrl(res.qrDataUrl);
@@ -106,7 +120,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, step, pendingToken, qrDataUrl, enrollLoading]);
+  }, [open, step, pendingToken, canEnroll2fa, qrDataUrl, enrollRetryNonce]);
 
   if (!open) return null;
 
@@ -183,7 +197,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
 
   const handleVerify2fa = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingToken) {
+    if (!pendingToken && !auth.pending2faSetup) {
       setError('Setup session expired. Sign in again to finish 2FA setup.');
       return;
     }
@@ -196,12 +210,12 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
           deviceLabel: deviceLabel.trim(),
           authorizeDevice: authorizeThisDevice,
         },
-        pendingToken
+        pendingToken ?? undefined
       );
       setVerifyCode('');
       setRecoveryCodes(res.recoveryCodes);
       setCompletedResult({
-        token: res.token || pendingToken,
+        token: res.token || pendingToken || '',
         auth: res.auth,
         authorizedDeviceLabel: authorizeThisDevice ? res.device?.label ?? null : null,
       });
@@ -450,8 +464,25 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
         {step === 'setup_2fa' && (
           <form onSubmit={handleVerify2fa} className="space-y-4">
             {enrollLoading || !qrDataUrl ? (
-              <div className="py-10 text-center text-xs text-[#6B6257] dark:text-[#A1978A]">
-                {error ? error : 'Preparing authenticator QR code...'}
+              <div className="py-10 text-center space-y-3">
+                <p
+                  className={`text-xs ${
+                    error
+                      ? 'font-medium text-red-700 dark:text-red-400'
+                      : 'text-[#6B6257] dark:text-[#A1978A]'
+                  }`}
+                >
+                  {error ? error : 'Preparing authenticator QR code...'}
+                </p>
+                {error && !enrollLoading && (
+                  <button
+                    type="button"
+                    onClick={() => setEnrollRetryNonce((n) => n + 1)}
+                    className="h-9 px-4 rounded-lg border border-[#DFD8CA] dark:border-[#2E2924] bg-[#F7F4EE] dark:bg-[#141210] text-xs font-medium text-[#1C1917] dark:text-[#F5F1EA] hover:border-amber-600/60 dark:hover:border-amber-400/60 cursor-pointer transition-colors"
+                  >
+                    Try Again
+                  </button>
+                )}
               </div>
             ) : (
               <>

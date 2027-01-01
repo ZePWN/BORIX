@@ -13,6 +13,8 @@ import type {
   ScheduleRule,
   ScheduleStatus,
   SoloistStatus,
+  SpotifyOAuthConfigPublic,
+  SpotifyOAuthConfigUpdateInput,
   SpotifyOAuthStatus,
   SpotifyPlaylistPreset,
   SpotifyReshuffleQuota,
@@ -282,6 +284,39 @@ export const borixApi = {
   },
 
   // Spotify OAuth & Soloist Playlist Playback
+  getSpotifyOAuthConfig(adminToken?: string | null): Promise<{
+    config: SpotifyOAuthConfigPublic;
+    spotifyOAuth: SpotifyOAuthStatus;
+  }> {
+    return requestJson('/api/spotify/oauth/config', {}, adminToken);
+  },
+
+  saveSpotifyOAuthConfig(
+    payload: SpotifyOAuthConfigUpdateInput,
+    adminToken?: string | null
+  ): Promise<{
+    ok: boolean;
+    config: SpotifyOAuthConfigPublic;
+    spotifyOAuth: SpotifyOAuthStatus;
+  }> {
+    return requestJson(
+      '/api/spotify/oauth/config',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    );
+  },
+
+  clearSpotifyOAuthConfig(adminToken?: string | null): Promise<{
+    ok: boolean;
+    config: SpotifyOAuthConfigPublic;
+    spotifyOAuth: SpotifyOAuthStatus;
+  }> {
+    return requestJson('/api/spotify/oauth/config', { method: 'DELETE' }, adminToken);
+  },
+
   getSpotifyOAuthUrl(token?: string | null): Promise<{ url: string }> {
     return requestJson('/api/spotify/oauth/url', {}, token);
   },
@@ -595,14 +630,14 @@ export const borixApi = {
   },
 
   startTotpEnrollment(
-    adminToken: string
+    adminToken?: string | null
   ): Promise<{ qrDataUrl: string; manualSecret: string; otpauthUri: string }> {
     return requestJson('/api/auth/2fa/enroll', { method: 'POST' }, adminToken);
   },
 
   verifyTotpSetup(
     payload: { code: string; deviceLabel: string; authorizeDevice?: boolean },
-    adminToken: string
+    adminToken?: string | null
   ): Promise<{
     ok: boolean;
     token: string | null;

@@ -131,6 +131,15 @@ export function isTrustedRequestOrigin(req: Request): boolean {
     }
   }
 
+  const customRedirectUrl = store.getSpotifyOAuthConfig()?.redirectUrl?.trim();
+  if (customRedirectUrl) {
+    try {
+      allowedOrigins.add(new URL(customRedirectUrl).origin);
+    } catch {
+      // Ignore malformed stored redirectUrl
+    }
+  }
+
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '')
     .toString()
     .split(',')[0]

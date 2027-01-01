@@ -260,6 +260,32 @@ export interface SpotifyOAuthStatus {
   product?: string;
 }
 
+export type SpotifyCredentialSource = 'backoffice' | 'env' | 'none';
+export type SpotifyRedirectSource = 'backoffice' | 'env' | 'default';
+
+export interface SpotifyOAuthConfigPublic {
+  clientId: string;
+  backofficeClientId: string;
+  clientIdSource: SpotifyCredentialSource;
+  hasClientSecret: boolean;
+  hasBackofficeClientSecret: boolean;
+  clientSecretSource: SpotifyCredentialSource;
+  redirectUrl: string;
+  effectiveRedirectUri: string;
+  fallbackRedirectUri: string;
+  redirectUrlSource: SpotifyRedirectSource;
+  configured: boolean;
+  hasBackofficeOverrides: boolean;
+  updatedAt?: string;
+}
+
+export interface SpotifyOAuthConfigUpdateInput {
+  clientId?: string;
+  clientSecret?: string;
+  redirectUrl?: string;
+  clearClientSecret?: boolean;
+}
+
 export interface SpotifyReshuffleQuota {
   limit: number;
   windowMinutes: number;
